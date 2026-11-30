@@ -458,6 +458,8 @@ var apiDocSeeds = []apiDocSeed{
 		Docs: apiRouteDocs{Methods: []string{"GET"}}},
 	{Route: manifest.Route{Prefix: "/api/server/agent/install/linux/{id}/{key}", Module: "server-agent", Owner: manifest.OwnerGo, Auth: manifest.AuthSession, ResponseMode: manifest.ResponseJSON, Description: "Linux agent install script", MatchMode: manifest.MatchPattern},
 		Docs: apiRouteDocs{Methods: []string{"GET"}}},
+	{Route: manifest.Route{Prefix: "/api/server/agent/install/macos/{id}/{key}", Module: "server-agent", Owner: manifest.OwnerGo, Auth: manifest.AuthSession, ResponseMode: manifest.ResponseJSON, Description: "macOS agent install script", MatchMode: manifest.MatchPattern},
+		Docs: apiRouteDocs{Methods: []string{"GET"}}},
 	{Route: manifest.Route{Prefix: "/api/server/agent/status/{id}", Module: "server-agent", Owner: manifest.OwnerGo, Auth: manifest.AuthSession, ResponseMode: manifest.ResponseJSON, Description: "Agent status detail", MatchMode: manifest.MatchPattern},
 		Docs: apiRouteDocs{Methods: []string{"GET"}}},
 	{Route: manifest.Route{Prefix: "/api/server/agent/connection-info/{id}", Module: "server-agent", Owner: manifest.OwnerGo, Auth: manifest.AuthSession, ResponseMode: manifest.ResponseJSON, Description: "Agent connection info", MatchMode: manifest.MatchPattern},

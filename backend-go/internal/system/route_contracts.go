@@ -731,6 +731,7 @@ func init() {
 	routeRequestContracts["/api/server/agent/uninstall/{id}"] = obj(nil, map[string]prop{"force": {t: "boolean"}})
 	routeRequestContracts["/api/server/agent/install-script/{id}"] = noBody
 	routeRequestContracts["/api/server/agent/install/linux/{id}/{key}"] = noBody
+	routeRequestContracts["/api/server/agent/install/macos/{id}/{key}"] = noBody
 	routeRequestContracts["/api/server/agent/install/win/{id}/{key}"] = noBody
 	routeRequestContracts["/api/server/agent/key/generate"] = noBody
 	routeRequestContracts["/api/server/agent/key"] = obj(nil, map[string]prop{"key": {t: "string"}})

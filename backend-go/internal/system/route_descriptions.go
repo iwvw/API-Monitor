@@ -575,6 +575,7 @@ var routeDescriptions = map[string]string{
 	"/api/server/agent/upload":                          "通过 Agent Key 鉴权的二进制文件直传端点（multipart，绕开 base64 与请求体大小限制）",
 	"/api/server/agent/install/win/{id}/{key}":          "生成 Windows 安装脚本",
 	"/api/server/agent/install/linux/{id}/{key}":        "生成 Linux 安装脚本",
+	"/api/server/agent/install/macos/{id}/{key}":        "生成 macOS 安装脚本",
 	"/api/server/agent/install-script/{id}":             "获取主机 Agent 安装脚本",
 	"/api/server/agent/heartbeat":                       "接收 Agent 心跳上报",
 	"/api/server/agent/status/{id}":                     "查询主机 Agent 状态",

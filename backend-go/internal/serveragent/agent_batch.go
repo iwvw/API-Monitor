@@ -441,7 +441,7 @@ func (s *Service) runAgentBatchItem(batch *AgentBatch, item *AgentBatchItem, ori
 		item.appendLog("Agent 离线，使用 SSH 安装")
 	}
 
-	script, err := s.renderAgentInstallScript(context.Background(), db, item.ServerID, origin)
+	script, err := s.renderAgentInstallScript(context.Background(), db, item.ServerID, origin, s.resolveHostPlatform(context.Background(), db, item.ServerID, conn))
 	if err != nil {
 		item.fail("生成安装脚本失败: " + err.Error())
 		return
@@ -488,7 +488,7 @@ func (s *Service) validateBatchSSHConfig(ctx context.Context, db *sql.DB, server
 	return nil
 }
 
-func (s *Service) renderAgentInstallScript(ctx context.Context, db *sql.DB, serverID string, origin agentInstallOrigin) (string, error) {
+func (s *Service) renderAgentInstallScript(ctx context.Context, db *sql.DB, serverID string, origin agentInstallOrigin, platform string) (string, error) {
 	proto := origin.Proto
 	if proto != "http" && proto != "https" {
 		proto = "https"
@@ -501,11 +501,40 @@ func (s *Service) renderAgentInstallScript(ctx context.Context, db *sql.DB, serv
 	req := httptest.NewRequest(http.MethodGet, "/?protocol="+url.QueryEscape(proto), nil).WithContext(ctx)
 	req.Host = host
 	rec := httptest.NewRecorder()
-	s.getAgentInstallScript(rec, req, db, serverID)
+	plat := strings.ToLower(strings.TrimSpace(platform))
+	if strings.Contains(plat, "mac") || strings.Contains(plat, "darwin") {
+		agentKey, err := s.getOrGenerateAgentKeyForServer(ctx, db, serverID)
+		if err != nil {
+			return "", err
+		}
+		s.getMacOSAgentInstallScript(rec, req, db, serverID, agentKey)
+	} else {
+		s.getAgentInstallScript(rec, req, db, serverID)
+	}
 	if rec.Code != http.StatusOK {
 		return "", errors.New(strings.TrimSpace(rec.Body.String()))
 	}
 	return rec.Body.String(), nil
+}
+
+// resolveHostPlatform 取主机的平台标识:优先在线连接元数据,其次 cached_info。
+// 批量安装 / 自动安装需要据此选择 Linux 还是 macOS 安装脚本。
+func (s *Service) resolveHostPlatform(ctx context.Context, db *sql.DB, serverID string, conn *AgentConnection) string {
+	if conn != nil {
+		if p := strings.TrimSpace(fmt.Sprint(conn.GetMetadata()["platform"])); p != "" && p != "<nil>" {
+			return strings.ToLower(p)
+		}
+	}
+	var cached sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT cached_info FROM server_accounts WHERE id = ?`, serverID).Scan(&cached); err == nil && cached.Valid {
+		var info map[string]interface{}
+		if json.Unmarshal([]byte(cached.String), &info) == nil {
+			if p, ok := info["platform"].(string); ok {
+				return strings.ToLower(strings.TrimSpace(p))
+			}
+		}
+	}
+	return ""
 }
 
 func (s *Service) waitForAgentReconnect(serverID string, afterConnectedAtMs int64, timeout time.Duration) bool {

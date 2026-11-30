@@ -393,6 +393,7 @@ func buildRoutes() []Route {
 		{Prefix: "/api/server/agent/upload", Module: "server-agent", Owner: OwnerGo, Auth: AuthAgent, ResponseMode: ResponseJSON, Description: "Binary file upload to a host via Agent Key (multipart)", MatchMode: MatchExact},
 		{Prefix: "/api/server/agent/install/win/{id}/{key}", Module: "server-agent", Owner: OwnerGo, Auth: AuthPublic, ResponseMode: ResponseJSON, Description: "Windows Agent install script", MatchMode: MatchPattern},
 		{Prefix: "/api/server/agent/install/linux/{id}/{key}", Module: "server-agent", Owner: OwnerGo, Auth: AuthPublic, ResponseMode: ResponseJSON, Description: "Linux Agent install script (key-gated)", MatchMode: MatchPattern},
+		{Prefix: "/api/server/agent/install/macos/{id}/{key}", Module: "server-agent", Owner: OwnerGo, Auth: AuthPublic, ResponseMode: ResponseJSON, Description: "macOS Agent install script (launchd, key-gated)", MatchMode: MatchPattern},
 		{Prefix: "/api/server/agent/install-script/{id}", Module: "server-agent", Owner: OwnerGo, Auth: AuthSession, ResponseMode: ResponseJSON, Description: "Agent install script", MatchMode: MatchPattern},
 		{Prefix: "/api/server/agent/heartbeat", Module: "server-agent", Owner: OwnerGo, Auth: AuthAPIKey, ResponseMode: ResponseJSON, Description: "Agent heartbeat", MatchMode: MatchExact},
 		{Prefix: "/api/server/agent/status/{id}", Module: "server-agent", Owner: OwnerGo, Auth: AuthSession, ResponseMode: ResponseJSON, Description: "Agent status", MatchMode: MatchPattern},

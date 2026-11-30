@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -2952,6 +2955,85 @@ func TestAgentQuickInstallCreatesHostFromName(t *testing.T) {
 	data = payload["data"].(map[string]interface{})
 	if data["serverId"] != serverID || data["isNew"] != false {
 		t.Fatalf("expected existing host reuse, data=%#v", data)
+	}
+}
+
+func TestMacOSAgentInstallScriptUsesLaunchd(t *testing.T) {
+	service, _ := testService(t)
+	service.cfg.AgentFileRoots = []string{"/Users/me/data"}
+
+	res := perform(service, http.MethodPost, "/api/server/agent/quick-install", `{"name":"mac-agent"}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("quick install status=%d body=%s", res.Code, res.Body.String())
+	}
+	data := decodePayload(t, res)["data"].(map[string]interface{})
+	serverID := data["serverId"].(string)
+	agentKey := data["agentKey"].(string)
+
+	res = perform(service, http.MethodGet, "/api/server/agent/install/macos/"+serverID+"/"+agentKey+"?protocol=https", "")
+	if res.Code != http.StatusOK {
+		t.Fatalf("keyed macos install status=%d body=%s", res.Code, res.Body.String())
+	}
+	body := res.Body.String()
+	for _, want := range []string{
+		`LAUNCHD_LABEL="com.apimonitor.agent"`,
+		`PLIST_PATH="/Library/LaunchDaemons/com.apimonitor.agent.plist"`,
+		`AGENT_URL="$AGENT_DOWNLOAD_BASE_URL/agent-darwin-$AGENT_ARCH"`,
+		`shasum -a 256`,
+		`launchctl bootstrap "system" "$PLIST_PATH"`,
+		`launchctl kickstart -k "system/$LAUNCHD_LABEL"`,
+		`<key>EnvironmentVariables</key>`,
+		`/Users/me/data`,
+		`SERVER_ID="` + serverID + `"`,
+		`install/macos/` + serverID + `/` + agentKey,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("macos install script missing %q: %s", want, body)
+		}
+	}
+	if strings.Contains(body, "systemctl") {
+		t.Fatalf("macos install script must not use systemctl: %s", body)
+	}
+	// 生成的是真正会被 curl|bash 执行的脚本,做一次 bash 语法校验(无 bash 的
+	// 环境跳过,不把平台差异变成硬失败)。
+	if bash, err := exec.LookPath("bash"); err == nil {
+		scriptPath := filepath.Join(t.TempDir(), "install-agent-macos.sh")
+		if err := os.WriteFile(scriptPath, []byte(body), 0o600); err != nil {
+			t.Fatalf("write macos install script: %v", err)
+		}
+		if out, err := exec.Command(bash, "-n", scriptPath).CombinedOutput(); err != nil {
+			t.Fatalf("macos install script has shell syntax errors: %v\n%s", err, out)
+		}
+	}
+
+	res = perform(service, http.MethodGet, "/api/server/agent/install/macos/"+serverID+"/bad-key", "")
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("bad keyed macos install status=%d body=%s", res.Code, res.Body.String())
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/server/agent/command/"+serverID+"?protocol=https", nil)
+	req.Host = "panel.example.com"
+	rec := httptest.NewRecorder()
+	service.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("install command status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	cmdData := decodePayload(t, rec)["data"].(map[string]interface{})
+	macCommand, _ := cmdData["macInstallCommand"].(string)
+	if !strings.Contains(macCommand, "/api/server/agent/install/macos/"+serverID+"/") {
+		t.Fatalf("macInstallCommand mismatch: %#v", cmdData["macInstallCommand"])
+	}
+
+	for _, tc := range []struct{ platform, arch, want string }{
+		{"macOS", "arm64", "agent-darwin-arm64"},
+		{"darwin", "aarch64", "agent-darwin-arm64"},
+		{"macOS", "x86_64", "agent-darwin-amd64"},
+		{"darwin", "amd64", "agent-darwin-amd64"},
+		{"Linux", "arm64", "agent-linux-arm64"},
+	} {
+		if got := agentBinaryFilenameFor(tc.platform, tc.arch); got != tc.want {
+			t.Fatalf("agentBinaryFilenameFor(%q, %q) = %q, want %q", tc.platform, tc.arch, got, tc.want)
+		}
 	}
 }
 

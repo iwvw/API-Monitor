@@ -76,6 +76,12 @@ func (s *Service) handleAgentRoutes(w http.ResponseWriter, r *http.Request, db *
 		agentKey := subparts[3]
 		s.getAgentInstallScriptWithKey(w, r, db, accountID, agentKey)
 
+	// GET /api/server/agent/install/macos/{id}/{key}
+	case len(subparts) == 4 && subparts[0] == "install" && subparts[1] == "macos" && r.Method == http.MethodGet:
+		accountID := subparts[2]
+		agentKey := subparts[3]
+		s.getMacOSAgentInstallScript(w, r, db, accountID, agentKey)
+
 	// GET /api/server/agent/install-script/{id}
 	case len(subparts) == 2 && subparts[0] == "install-script" && r.Method == http.MethodGet:
 		accountID := subparts[1]

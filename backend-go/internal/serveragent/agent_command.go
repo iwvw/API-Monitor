@@ -38,12 +38,14 @@ func (s *Service) getAgentInstallCommand(w http.ResponseWriter, r *http.Request,
 	baseURL := fmt.Sprintf("%s://%s", proto, serverURL)
 	installScriptURL := appendInstallProtocol(fmt.Sprintf("%s/api/server/agent/install/linux/%s/%s", baseURL, accountID, agentKey), proto)
 	winInstallURL := appendInstallProtocol(fmt.Sprintf("%s/api/server/agent/install/win/%s/%s", baseURL, accountID, agentKey), proto)
+	macInstallURL := appendInstallProtocol(fmt.Sprintf("%s/api/server/agent/install/macos/%s/%s", baseURL, accountID, agentKey), proto)
 
 	// Agent 二进制下载基址:优先用户设置,其次构建期注入的公开 release,
 	// 最后才回退到面板自身 /agent(镜像已不再内置二进制)。
 	agentDownloadURL := s.resolveAgentDownloadBaseURL(r.Context(), db, baseURL)
 	installCommand := fmt.Sprintf(`curl -fsSL %s | bash`, installScriptURL)
 	winInstallCommand := fmt.Sprintf(`powershell -c "irm %s | iex"`, winInstallURL)
+	macInstallCommand := fmt.Sprintf(`curl -fsSL %s | bash`, macInstallURL)
 	manualCommand := fmt.Sprintf(`# Download and run Agent
 wget %s -O install-agent.sh
 chmod +x install-agent.sh
@@ -63,6 +65,8 @@ sudo ./install-agent.sh`, installScriptURL)
 			"installScriptUrl":  installScriptURL,
 			"installCommand":    installCommand,
 			"winInstallCommand": winInstallCommand,
+			"macInstallScriptUrl": macInstallURL,
+			"macInstallCommand": macInstallCommand,
 			"manualCommand":     manualCommand,
 			"curlCommand":       installCommand,
 			"timestamp":         time.Now().Format("2006-01-02 15:04:05"),

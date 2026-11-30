@@ -35,45 +35,21 @@ func (s *Service) handleAgentQuickInstall(w http.ResponseWriter, r *http.Request
 	if serverID == "" {
 		serverID = req.ID
 	}
+	created := false
 	if serverID == "" {
-		createdID, created, err := s.ensureQuickInstallAgentHost(r.Context(), db, req.Name)
+		createdID, wasCreated, err := s.ensureQuickInstallAgentHost(r.Context(), db, req.Name)
 		if err != nil {
 			response.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		serverID = createdID
-
-		rec := httptest.NewRecorder()
-		s.getAgentInstallCommand(rec, r, db, serverID)
-		if rec.Code < 200 || rec.Code >= 300 {
-			for k, values := range rec.Header() {
-				for _, value := range values {
-					w.Header().Add(k, value)
-				}
-			}
-			w.WriteHeader(rec.Code)
-			_, _ = w.Write(rec.Body.Bytes())
-			return
-		}
-
-		var payload map[string]interface{}
-		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
-			response.Error(w, http.StatusInternalServerError, "invalid install command response")
-			return
-		}
-		data, _ := payload["data"].(map[string]interface{})
-		if data == nil {
-			data = map[string]interface{}{}
-		}
-		data["serverId"] = serverID
-		data["isNew"] = created
-		payload["data"] = data
-		response.JSON(w, http.StatusOK, payload)
-		return
+		created = wasCreated
 	}
 
+	// 统一返回安装命令面板所需的完整数据(含 Linux / macOS / Windows 三种命令),
+	// 新建与复用主机走同一条路径,避免复用主机时缺失 macOS/Windows 命令。
 	rec := httptest.NewRecorder()
-	s.getAgentInstallScript(rec, r, db, serverID)
+	s.getAgentInstallCommand(rec, r, db, serverID)
 	if rec.Code < 200 || rec.Code >= 300 {
 		for k, values := range rec.Header() {
 			for _, value := range values {
@@ -85,15 +61,19 @@ func (s *Service) handleAgentQuickInstall(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	script := rec.Body.String()
-	response.JSON(w, http.StatusOK, map[string]interface{}{
-		"success": true,
-		"data": map[string]interface{}{
-			"serverId": serverID,
-			"script":   script,
-			"command":  "curl -fsSL " + s.agentInstallURL(r.Context(), db, r, serverID) + " | bash",
-		},
-	})
+	var payload map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		response.Error(w, http.StatusInternalServerError, "invalid install command response")
+		return
+	}
+	data, _ := payload["data"].(map[string]interface{})
+	if data == nil {
+		data = map[string]interface{}{}
+	}
+	data["serverId"] = serverID
+	data["isNew"] = created
+	payload["data"] = data
+	response.JSON(w, http.StatusOK, payload)
 }
 
 func (s *Service) ensureQuickInstallAgentHost(ctx context.Context, db *sql.DB, name string) (string, bool, error) {
@@ -136,11 +116,6 @@ func (s *Service) ensureQuickInstallAgentHost(ctx context.Context, db *sql.DB, n
 		return "", false, err
 	}
 	return id, true, nil
-}
-
-func (s *Service) agentInstallURL(ctx context.Context, db *sql.DB, r *http.Request, serverID string) string {
-	proto, host := s.resolveInstallOrigin(ctx, db, r, "")
-	return fmt.Sprintf("%s://%s/api/server/agent/install-script/%s", proto, host, serverID)
 }
 
 // resolveInstallOrigin 解析 Agent 安装 / 自更新使用的面板来源地址。
@@ -841,7 +816,8 @@ func (s *Service) handleAgentAutoInstall(w http.ResponseWriter, r *http.Request,
 	if s.presence != nil {
 		s.presence.suppress(serverID, 10*time.Minute)
 	}
-	script, err := s.renderAgentInstallScript(r.Context(), db, serverID, origin)
+	onlineConn, _ := s.registry.Get(serverID)
+	script, err := s.renderAgentInstallScript(r.Context(), db, serverID, origin, s.resolveHostPlatform(r.Context(), db, serverID, onlineConn))
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]interface{}{
 			"success": false,
@@ -949,10 +925,21 @@ func (s *Service) fetchAgentBinarySHA256(ctx context.Context, downloadURL string
 }
 
 func agentBinaryFilenameFor(platform, arch string) string {
-	if strings.Contains(platform, "windows") || strings.Contains(platform, "win") {
+	p := strings.ToLower(platform)
+	a := strings.ToLower(arch)
+	isArm := strings.Contains(a, "arm64") || strings.Contains(a, "aarch64")
+	// 注意:"darwin" 里含子串 "win",必须先把 macOS 判定放在 Windows 之前,
+	// 否则 macOS 主机会被误判成 Windows。
+	if strings.Contains(p, "mac") || strings.Contains(p, "darwin") {
+		if isArm {
+			return "agent-darwin-arm64"
+		}
+		return "agent-darwin-amd64"
+	}
+	if strings.Contains(p, "windows") || strings.Contains(p, "win") {
 		return "agent-windows-amd64.exe"
 	}
-	if strings.Contains(arch, "arm64") || strings.Contains(arch, "aarch64") {
+	if isArm {
 		return "agent-linux-arm64"
 	}
 	return "agent-linux-amd64"
