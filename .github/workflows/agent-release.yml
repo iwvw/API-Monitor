@@ -52,7 +52,7 @@ env:
 
 jobs:
   # ==========================================
-  # 编译三平台 Agent
+  # 编译各平台 Agent(Linux / Windows / macOS)
   # ==========================================
   build-agent:
     runs-on: ${{ matrix.os }}
@@ -63,16 +63,32 @@ jobs:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-latest
             output_name: agent-linux-amd64
-            # 单元测试与三平台编译解耦:只跑一次,省掉 Windows/arm64 各一次
+            build_flags: ""
+            # 单元测试与多平台编译解耦:只跑一次,省掉 Windows/arm64 各一次
             # debug 全量编译(Windows 上这一步曾是整条流水线最长环节)。
             run_tests: "true"
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             output_name: agent-linux-arm64
+            build_flags: ""
             run_tests: "false"
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             output_name: agent-windows-amd64.exe
+            build_flags: ""
+            run_tests: "false"
+          # macOS:在 Apple Silicon runner 上交叉编译两种架构(Apple clang 自带
+          # x86_64 目标)。--no-default-features 关掉未在 Agent 源码中使用的
+          # nvml 依赖,避免 nvml-wrapper 在 darwin 上的构建差异。
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            output_name: agent-darwin-arm64
+            build_flags: "--no-default-features"
+            run_tests: "false"
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            output_name: agent-darwin-amd64
+            build_flags: "--no-default-features"
             run_tests: "false"
 
     steps:
@@ -86,7 +102,7 @@ jobs:
           cache-workspaces: agent-rust
 
       - name: Install musl-tools (Linux)
-        if: matrix.target != 'x86_64-pc-windows-msvc'
+        if: contains(matrix.target, 'linux')
         run: |
           sudo find /etc/apt/sources.list.d -maxdepth 1 -type f \( -iname '*microsoft*' -o -iname '*azure*' \) -delete
           sudo sed -i.bak '/packages\.microsoft\.com/d' /etc/apt/sources.list /etc/apt/sources.list.d/* 2>/dev/null || true
@@ -106,7 +122,7 @@ jobs:
       - name: Build Agent
         working-directory: agent-rust
         shell: bash
-        run: cargo build --target ${{ matrix.target }} --release
+        run: cargo build --target ${{ matrix.target }} --release ${{ matrix.build_flags }}
 
       - name: Copy & Rename Binary
         shell: bash
@@ -159,7 +175,7 @@ jobs:
         run: |
           set -euo pipefail
           fail=0
-          for name in agent-linux-amd64 agent-linux-arm64 agent-windows-amd64.exe; do
+          for name in agent-linux-amd64 agent-linux-arm64 agent-windows-amd64.exe agent-darwin-amd64 agent-darwin-arm64; do
             for f in "$name" "$name.sha256"; do
               if [ ! -s "agent-assets/$f" ]; then
                 echo "::error::缺少产物 agent-assets/$f —— 拒绝发布不完整的 release"
@@ -197,7 +213,7 @@ jobs:
           RELEASE_TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
-          NOTES="agent v${VERSION} —— $(git rev-parse --short HEAD) 构建的 Agent 三平台产物,供面板与主机匿名直链下载。"
+          NOTES="agent v${VERSION} —— $(git rev-parse --short HEAD) 构建的 Agent 多平台产物(Linux/Windows/macOS),供面板与主机匿名直链下载。"
           if ! gh release view "$RELEASE_TAG" --repo "$AGENTS_REPO" >/dev/null 2>&1; then
             gh release create "$RELEASE_TAG" --repo "$AGENTS_REPO" --target main \
               --title "Agent ${RELEASE_TAG}" --notes "$NOTES"

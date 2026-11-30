@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 // Cargo.lock），必须同时递增 [package].version。
 //
 // 背景：滚动 release（built-agents）按版本号识别新旧；若改了 Agent 源码却没
-// bump 版本，三平台二进制会被重建但版本号不变，各主机 batch-upgrade 无从判断
+// bump 版本，各平台二进制会被重建但版本号不变，各主机 batch-upgrade 无从判断
 // 是否需要更新，导致「代码已发布、主机永远升不上去」。
 //
 // 分层：

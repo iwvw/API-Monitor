@@ -48,7 +48,7 @@ API Monitor —— 自托管 API / 云资源 / 主机监控面板。前端 React
 
 - `package.json` 的 `version` 是**唯一**正式版本来源；Git tag/Release 加 `v` 前缀（`v2.0.1`）。不要在 `dev` 手动改版本或以 tag 代替源码版本。
 - 发布链路全自动:合并 `dev`→`main` → `Bump Main Version` 工作流递增 → Release 工作流建 tag、多架构 Docker 镜像,全绿后才把草稿转公开。发失败保留草稿。
-- **Agent 与镜像解耦**:Agent 二进制不再打进镜像。`agent-release.yml` 单独构建三平台并发布到**本仓库**的 release(仓库为 public,可匿名直链;dev 用滚动 tag `built-agents`,正式发布用 `agent-v<Cargo.toml 版本>`;产物按「三平台一组」上传,含 `.sha256`)。镜像构建期注入 `AGENT_DOWNLOAD_URL` 指向该 release,主机安装与 Agent 自升级都走匿名直链;离线/内网部署可用 `--build-arg INCLUDE_AGENTS=true` 把三平台产物(预置在 `agent-rust/` 下)重新打进镜像。
+- **Agent 与镜像解耦**:Agent 二进制不再打进镜像。`agent-release.yml` 单独构建 Linux/Windows/macOS 多平台产物并发布到**本仓库**的 release(仓库为 public,可匿名直链;dev 用滚动 tag `built-agents`,正式发布用 `agent-v<Cargo.toml 版本>`;产物按多平台一组上传,含 `.sha256`)。镜像构建期注入 `AGENT_DOWNLOAD_URL` 指向该 release,主机安装与 Agent 自升级都走匿名直链;离线/内网部署可用 `--build-arg INCLUDE_AGENTS=true` 把已预置在 `agent-rust/` 下的 Linux/Windows 产物重新打进镜像(macOS 产物需在 macOS runner 上构建,不随离线镜像内置)。
 - `dev` 分支推送触发 `ci-cd.yml`:前端 lint/test/build + Go 测试(按包分 2 片并行)+ 多架构镜像,镜像 tag `dev`。发布 Agent 用默认 `GITHUB_TOKEN`(`contents: write`),不需要额外 secret。
 
 ## 多窗口 / 多 Agent 协作
