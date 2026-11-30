@@ -13,6 +13,8 @@ mod nat;
 mod p2p;
 mod protocol;
 mod proxy_runtime;
+// 订阅用户流量采集依赖 Linux 的 sing-box 托管代理与 /proc,仅在 Linux 编译和使用。
+#[cfg(target_os = "linux")]
 mod proxy_traffic;
 mod pty;
 mod relay_http;
@@ -75,8 +77,6 @@ fn agent_capabilities() -> Vec<String> {
     let mut capabilities = vec![
         "terminal_stream_v2".to_string(),
         "self_update_v1".to_string(),
-        "cloudflared_runtime_v1".to_string(),
-        "tcp_forwarder_v1".to_string(),
         "p2p_v1".to_string(),
         "storage_node_v1".to_string(),
         "file_upload_url_v1".to_string(),
@@ -84,13 +84,20 @@ fn agent_capabilities() -> Vec<String> {
         "aiagent_stream_v1".to_string(),
         "aiagent_lifecycle_v1".to_string(),
     ];
+    // 隧道(cloudflared)与端口转发(relay)的服务托管目前只实现了 Linux systemd 与
+    // Windows 两套后端;macOS 未移植,故不声明这两项能力,避免面板下发后必然失败。
+    #[cfg(not(target_os = "macos"))]
+    {
+        capabilities.push("cloudflared_runtime_v1".to_string());
+        capabilities.push("tcp_forwarder_v1".to_string());
+    }
     #[cfg(target_os = "linux")]
     capabilities.push("proxy_runtime_v1".to_string());
     #[cfg(target_os = "linux")]
     capabilities.push("proxy_runtime_lifecycle_v2".to_string());
     #[cfg(target_os = "linux")]
     capabilities.push("proxy_user_traffic_v1".to_string());
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     capabilities.push("self_uninstall_v1".to_string());
     #[cfg(target_os = "windows")]
     let capabilities = {
@@ -471,7 +478,8 @@ async fn main() {
         tokio::spawn(run_offline_sampler(store, collector_clone, interval));
     }
 
-    #[cfg(unix)]
+    // 订阅用户流量采样依赖 Linux 的 sing-box 托管代理与 /proc,仅 Linux 启动。
+    #[cfg(target_os = "linux")]
     tokio::spawn(proxy_traffic::run(config.clone()));
 
     tokio::spawn(storage_server::run(
@@ -2324,6 +2332,13 @@ fn agent_binary_filename() -> Result<&'static str, String> {
     if cfg!(target_os = "windows") {
         return Ok("agent-windows-amd64.exe");
     }
+    if cfg!(target_os = "macos") {
+        return match normalized_agent_arch().as_str() {
+            "amd64" => Ok("agent-darwin-amd64"),
+            "arm64" => Ok("agent-darwin-arm64"),
+            other => Err(format!("不支持的 Agent 架构: {}", other)),
+        };
+    }
     match normalized_agent_arch().as_str() {
         "amd64" => Ok("agent-linux-amd64"),
         "arm64" => Ok("agent-linux-arm64"),
@@ -2358,6 +2373,18 @@ fn take_upgrade_status_file() -> Option<serde_json::Value> {
     Some(value)
 }
 
+/// 服务托管后端标识:macOS 用 launchd,其余 unix 用 systemd。自更新 / 自卸载
+/// 脚本据此选择停服、装二进制、重启的方式(脚本会读到 SERVICE_KIND 变量)。
+#[cfg(target_os = "macos")]
+const SERVICE_KIND: &str = "launchd";
+#[cfg(not(target_os = "macos"))]
+const SERVICE_KIND: &str = "systemd";
+
+/// macOS LaunchDaemon 约定:label 与 plist 路径。安装脚本、Agent 自更新 / 自卸载
+/// 脚本以及 CLI `install` / `uninstall` 必须共用同一份,否则会各写各的 plist。
+const MACOS_LAUNCHD_LABEL: &str = "com.apimonitor.agent";
+const MACOS_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/com.apimonitor.agent.plist";
+
 fn schedule_self_update(download_url: &str, expected_sha256: &str) -> Result<(), String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("获取当前 Agent 路径失败: {}", e))?;
@@ -2378,7 +2405,7 @@ fn schedule_self_update(download_url: &str, expected_sha256: &str) -> Result<(),
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn schedule_self_uninstall() -> Result<(), String> {
     let exe_path =
         std::env::current_exe().map_err(|e| format!("获取当前 Agent 路径失败: {}", e))?;
@@ -2393,24 +2420,28 @@ fn schedule_self_uninstall() -> Result<(), String> {
         .as_millis();
     let script_path =
         std::env::temp_dir().join(format!("api-monitor-agent-uninstall-{}.sh", timestamp_ms));
-    let unit_name = format!("api-monitor-agent-uninstall-{}", timestamp_ms);
     let agent_pid = std::process::id();
-    let script = render_self_uninstall_script(install_dir, &script_path, agent_pid);
+    let script = render_self_uninstall_script(install_dir, &script_path, agent_pid, SERVICE_KIND);
     fs::write(&script_path, script).map_err(|e| format!("写入卸载脚本失败: {}", e))?;
 
-    if let Ok(status) = Command::new("systemd-run")
-        .args([
-            "--unit",
-            &unit_name,
-            "--collect",
-            "--quiet",
-            "sh",
-            &script_path.to_string_lossy(),
-        ])
-        .status()
+    // systemd-run 只在 Linux 存在;macOS 无此命令,直接走 nohup 分离进程。
+    #[cfg(target_os = "linux")]
     {
-        if status.success() {
-            return Ok(());
+        let unit_name = format!("api-monitor-agent-uninstall-{}", timestamp_ms);
+        if let Ok(status) = Command::new("systemd-run")
+            .args([
+                "--unit",
+                &unit_name,
+                "--collect",
+                "--quiet",
+                "sh",
+                &script_path.to_string_lossy(),
+            ])
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
         }
     }
 
@@ -2427,7 +2458,7 @@ fn schedule_self_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn validate_self_uninstall_dir(install_dir: &std::path::Path) -> Result<(), String> {
     let expected = std::path::Path::new("/opt/api-monitor-agent");
     if install_dir != expected {
@@ -2439,21 +2470,25 @@ fn validate_self_uninstall_dir(install_dir: &std::path::Path) -> Result<(), Stri
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn render_self_uninstall_script(
     install_dir: &std::path::Path,
     script_path: &std::path::Path,
     agent_pid: u32,
+    service_kind: &str,
 ) -> String {
     format!(
         r#"#!/bin/sh
 set -eu
 LOG="/tmp/api-monitor-agent-uninstall.log"
 exec >>"$LOG" 2>&1
-echo "API Monitor Agent uninstall started at $(date -Is)"
+echo "API Monitor Agent uninstall started at $(date)"
 INSTALL_DIR={install_dir}
 SCRIPT_PATH={script_path}
 AGENT_PID={agent_pid}
+SERVICE_KIND={service_kind}
+LAUNCHD_LABEL={launchd_label}
+LAUNCHD_PLIST={launchd_plist}
 
 if [ "$(id -u)" -eq 0 ]; then
     SUDO=""
@@ -2475,7 +2510,15 @@ esac
 # Give the Agent enough time to return the accepted task result before its
 # control connection is stopped.
 sleep 2
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files api-monitor-agent.service >/dev/null 2>&1; then
+if [ "$SERVICE_KIND" = "launchd" ]; then
+    # macOS:先摘掉 launchd 服务与 plist,再删安装目录。服务仍注册时 KeepAlive
+    # 会立刻把旧进程重新拉起,所以顺序不能反。
+    $SUDO launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    $SUDO launchctl unload "$LAUNCHD_PLIST" >/dev/null 2>&1 || true
+    $SUDO kill "$AGENT_PID" 2>/dev/null || true
+    $SUDO rm -f "$LAUNCHD_PLIST"
+    $SUDO rm -rf -- "$INSTALL_DIR"
+elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files api-monitor-agent.service >/dev/null 2>&1; then
     # Defensive cleanup: the control plane normally removes these resources
     # first, but self-uninstall must never leave a publishable proxy service
     # running if the orchestration sequence was interrupted.
@@ -2513,15 +2556,18 @@ else
 fi
 
 rm -f -- "$SCRIPT_PATH"
-echo "API Monitor Agent uninstall completed at $(date -Is)"
+echo "API Monitor Agent uninstall completed at $(date)"
 "#,
         install_dir = sh_quote(&install_dir.to_string_lossy()),
         script_path = sh_quote(&script_path.to_string_lossy()),
         agent_pid = agent_pid,
+        service_kind = sh_quote(service_kind),
+        launchd_label = sh_quote(MACOS_LAUNCHD_LABEL),
+        launchd_plist = sh_quote(MACOS_LAUNCHD_PLIST),
     )
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn schedule_self_uninstall() -> Result<(), String> {
     Err("当前平台暂不支持 Agent 自卸载".to_string())
 }
@@ -2670,6 +2716,7 @@ fn render_self_update_unix_script(
     exe_path: &std::path::Path,
     download_url: &str,
     expected_sha256: &str,
+    service_kind: &str,
 ) -> String {
     let agent_pid = std::process::id();
     format!(
@@ -2678,11 +2725,14 @@ set -eu
 LOG="/tmp/api-monitor-agent-upgrade.log"
 RESULT_FILE="/tmp/api-monitor-agent-upgrade-result.json"
 exec >>"$LOG" 2>&1
-echo "API Monitor Agent self-update started at $(date -Is)"
+echo "API Monitor Agent self-update started at $(date)"
 AGENT_PATH={agent_path}
 DOWNLOAD_URL={download_url}
 EXPECTED_SHA256={expected_sha256}
 AGENT_PID={agent_pid}
+SERVICE_KIND={service_kind}
+LAUNCHD_LABEL={launchd_label}
+LAUNCHD_PLIST={launchd_plist}
 TMP_AGENT="$(mktemp /tmp/api-monitor-agent.XXXXXX)"
 cleanup() {{
     rm -f "$TMP_AGENT"
@@ -2734,7 +2784,12 @@ fi
 
 sleep 2
 HAS_SYSTEMD_SERVICE=0
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files api-monitor-agent.service >/dev/null 2>&1; then
+if [ "$SERVICE_KIND" = "launchd" ]; then
+    # launchd:先摘掉服务再换二进制。KeepAlive 会在服务仍注册时把旧进程重新拉起,
+    # 因此 bootout/unload 必须在替换前完成;bootout 失败时回退到 unload(旧系统)。
+    $SUDO launchctl bootout "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    $SUDO launchctl unload "$LAUNCHD_PLIST" >/dev/null 2>&1 || true
+elif command -v systemctl >/dev/null 2>&1 && $SUDO systemctl list-unit-files api-monitor-agent.service >/dev/null 2>&1; then
     HAS_SYSTEMD_SERVICE=1
     $SUDO systemctl stop api-monitor-agent.service || true
 else
@@ -2746,19 +2801,33 @@ $SUDO install -m 0755 "$TMP_AGENT" "$AGENT_PATH"
 
 printf '{{"state":"succeeded","version":"%s"}}' "$NEW_VERSION" > "$RESULT_FILE" 2>/dev/null || true
 
-if [ "$HAS_SYSTEMD_SERVICE" = "1" ]; then
+if [ "$SERVICE_KIND" = "launchd" ]; then
+    $SUDO chmod 644 "$LAUNCHD_PLIST" 2>/dev/null || true
+    $SUDO launchctl bootstrap "system" "$LAUNCHD_PLIST" >/dev/null 2>&1 \
+        || $SUDO launchctl load -w "$LAUNCHD_PLIST" >/dev/null 2>&1 || true
+    $SUDO launchctl kickstart -k "system/$LAUNCHD_LABEL" >/dev/null 2>&1 || true
+    # plist 缺失(例如 Agent 以手动前台方式启动)时 launchd 拉不起来,退回 nohup,
+    # 至少保证升级后进程继续运行。
+    if ! $SUDO launchctl print "system/$LAUNCHD_LABEL" >/dev/null 2>&1 \
+        && ! $SUDO launchctl list 2>/dev/null | grep -q "$LAUNCHD_LABEL"; then
+        nohup "$AGENT_PATH" >/tmp/api-monitor-agent.log 2>&1 &
+    fi
+elif [ "$HAS_SYSTEMD_SERVICE" = "1" ]; then
     $SUDO systemctl daemon-reload || true
     $SUDO systemctl start api-monitor-agent.service
 else
     nohup "$AGENT_PATH" >/tmp/api-monitor-agent.log 2>&1 &
 fi
 
-echo "API Monitor Agent self-update completed at $(date -Is)"
+echo "API Monitor Agent self-update completed at $(date)"
 "#,
         agent_path = sh_quote(&exe_path.to_string_lossy()),
         download_url = sh_quote(download_url),
         expected_sha256 = sh_quote(expected_sha256),
         agent_pid = agent_pid,
+        service_kind = sh_quote(service_kind),
+        launchd_label = sh_quote(MACOS_LAUNCHD_LABEL),
+        launchd_plist = sh_quote(MACOS_LAUNCHD_PLIST),
     )
 }
 
@@ -2772,23 +2841,28 @@ fn schedule_self_update_unix(
 ) -> Result<(), String> {
     let script_path =
         std::env::temp_dir().join(format!("api-monitor-agent-upgrade-{}.sh", timestamp_ms));
-    let unit_name = format!("api-monitor-agent-upgrade-{}", timestamp_ms);
-    let script = render_self_update_unix_script(exe_path, download_url, expected_sha256);
+    let script =
+        render_self_update_unix_script(exe_path, download_url, expected_sha256, SERVICE_KIND);
     fs::write(&script_path, script).map_err(|e| format!("写入升级脚本失败: {}", e))?;
 
-    if let Ok(status) = Command::new("systemd-run")
-        .args([
-            "--unit",
-            &unit_name,
-            "--collect",
-            "--quiet",
-            "sh",
-            &script_path.to_string_lossy(),
-        ])
-        .status()
+    // systemd-run 只在 Linux 存在;macOS 无此命令,直接走 nohup 分离进程。
+    #[cfg(target_os = "linux")]
     {
-        if status.success() {
-            return Ok(());
+        let unit_name = format!("api-monitor-agent-upgrade-{}", timestamp_ms);
+        if let Ok(status) = Command::new("systemd-run")
+            .args([
+                "--unit",
+                &unit_name,
+                "--collect",
+                "--quiet",
+                "sh",
+                &script_path.to_string_lossy(),
+            ])
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
         }
     }
 
@@ -3476,6 +3550,153 @@ async fn send_task_error(task_id: &str, err_msg: &str, tx: OutboundQueues) {
     let _ = tx.send_normal(msg).await;
 }
 
+/// 转义 plist XML 文本节点里的特殊字符。plist 是 XML,未转义时一旦出现 `&`
+/// 就会让 launchd 解析失败。
+#[cfg(target_os = "macos")]
+fn plist_escape(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_environment_xml() -> String {
+    match std::env::var("API_MONITOR_FILE_ROOTS") {
+        Ok(value) if !value.is_empty() => format!(
+            "  <key>EnvironmentVariables</key>\n  <dict>\n    <key>API_MONITOR_FILE_ROOTS</key>\n    <string>{}</string>\n  </dict>\n",
+            plist_escape(&value)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// 生成 macOS LaunchDaemon plist。与面板安装脚本里的模板保持同一份字段,
+/// 否则 CLI 安装与脚本安装会写出行为不一致的服务。
+#[cfg(target_os = "macos")]
+fn render_macos_launchd_plist(server_url: &str, server_id: &str, agent_key: &str) -> String {
+    let install_dir = crate::config::agent_base_dir();
+    let exe = install_dir.join("api-monitor-agent").to_string_lossy().to_string();
+    let workdir = install_dir.to_string_lossy().to_string();
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{exe}</string>
+    <string>-s</string>
+    <string>{server_url}</string>
+    <string>--id</string>
+    <string>{server_id}</string>
+    <string>-k</string>
+    <string>{agent_key}</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>WorkingDirectory</key>
+  <string>{workdir}</string>
+  <key>StandardOutPath</key>
+  <string>/var/log/api-monitor-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/var/log/api-monitor-agent.log</string>
+{env}</dict>
+</plist>
+"#,
+        label = plist_escape(MACOS_LAUNCHD_LABEL),
+        exe = plist_escape(&exe),
+        server_url = plist_escape(server_url),
+        server_id = plist_escape(server_id),
+        agent_key = plist_escape(agent_key),
+        workdir = plist_escape(&workdir),
+        env = launchd_environment_xml(),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn macos_install_launchd(cli: &CliArgs) -> Result<(), String> {
+    let server_url = cli
+        .server_url
+        .clone()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "install 需要 --server".to_string())?;
+    let server_id = cli
+        .server_id
+        .clone()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "install 需要 --id".to_string())?;
+    let agent_key = cli
+        .agent_key
+        .clone()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "install 需要 --key".to_string())?;
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("install 需要 root 权限(写入 /Library/LaunchDaemons)".to_string());
+    }
+
+    let plist = render_macos_launchd_plist(&server_url, &server_id, &agent_key);
+    fs::write(MACOS_LAUNCHD_PLIST, plist)
+        .map_err(|e| format!("写入 launchd plist 失败: {}", e))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(
+            MACOS_LAUNCHD_PLIST,
+            fs::Permissions::from_mode(0o644),
+        );
+    }
+
+    // 先摘掉旧服务,避免 bootstrap 报 already loaded。
+    let label = format!("system/{}", MACOS_LAUNCHD_LABEL);
+    let _ = Command::new("launchctl")
+        .args(["bootout", label.as_str()])
+        .status();
+    let _ = Command::new("launchctl")
+        .args(["unload", MACOS_LAUNCHD_PLIST])
+        .status();
+
+    let status = Command::new("launchctl")
+        .args(["bootstrap", "system", MACOS_LAUNCHD_PLIST])
+        .status()
+        .map_err(|e| format!("执行 launchctl bootstrap 失败: {}", e))?;
+    if !status.success() {
+        // 旧版 macOS 没有 bootstrap/bootout,回退到 load -w。
+        let fallback = Command::new("launchctl")
+            .args(["load", "-w", MACOS_LAUNCHD_PLIST])
+            .status()
+            .map_err(|e| format!("执行 launchctl load 失败: {}", e))?;
+        if !fallback.success() {
+            return Err("launchctl 加载服务失败".to_string());
+        }
+    }
+    let _ = Command::new("launchctl")
+        .args(["kickstart", "-k", label.as_str()])
+        .status();
+    println!("✅ 已写入 launchd 服务并启动: {}", MACOS_LAUNCHD_PLIST);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_uninstall_launchd() -> Result<(), String> {
+    if unsafe { libc::geteuid() } != 0 {
+        return Err("uninstall 需要 root 权限".to_string());
+    }
+    let label = format!("system/{}", MACOS_LAUNCHD_LABEL);
+    let _ = Command::new("launchctl")
+        .args(["bootout", label.as_str()])
+        .status();
+    let _ = Command::new("launchctl")
+        .args(["unload", MACOS_LAUNCHD_PLIST])
+        .status();
+    let _ = fs::remove_file(MACOS_LAUNCHD_PLIST);
+    println!("✅ 已移除 launchd 服务: {}", MACOS_LAUNCHD_PLIST);
+    Ok(())
+}
+
 fn handle_action(action: &str, cli: &CliArgs) -> Result<(), String> {
     if action == "sample" || action == "probe" {
         let mut collector = Collector::new();
@@ -3580,9 +3801,13 @@ fn handle_action(action: &str, cli: &CliArgs) -> Result<(), String> {
                     ))
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             {
-                Err("install 命令仅在 Windows 上可用".to_string())
+                macos_install_launchd(cli)
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                Err("install 命令在 Linux 上由面板安装脚本负责".to_string())
             }
         }
         "uninstall" | "remove" => {
@@ -3608,9 +3833,13 @@ fn handle_action(action: &str, cli: &CliArgs) -> Result<(), String> {
                 println!("✅ 已成功取消用户级开机自启且清理了自启脚本");
                 Ok(())
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
             {
-                Err("uninstall 命令仅在 Windows 上可用".to_string())
+                macos_uninstall_launchd()
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+            {
+                Err("uninstall 命令在 Linux 上由面板卸载流程负责".to_string())
             }
         }
         "svc-install" | "svc-uninstall" | "start" | "stop" => {
@@ -3766,6 +3995,7 @@ mod tests {
             std::path::Path::new("/opt/api-monitor-agent/api-monitor-agent"),
             "https://panel.example.com/agent/agent-linux-arm64",
             "9f2c1e0b7a4d3c5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6",
+            SERVICE_KIND,
         );
 
         // 校验和必须写进脚本
@@ -3797,6 +4027,7 @@ mod tests {
             std::path::Path::new("/opt/api-monitor-agent/api-monitor-agent"),
             "https://panel.example.com/agent/agent-linux-arm64",
             "9f2c1e0b7a4d3c5e6f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6",
+            SERVICE_KIND,
         );
         assert!(script.contains("缺少 sha256sum/shasum"));
     }
@@ -3845,6 +4076,7 @@ mod tests {
             std::path::Path::new("/opt/api-monitor-agent"),
             std::path::Path::new("/tmp/api-monitor-agent-uninstall-test.sh"),
             1234,
+            SERVICE_KIND,
         );
 
         let disable = script
@@ -3853,9 +4085,12 @@ mod tests {
         let remove_unit = script
             .find("rm -f /etc/systemd/system/api-monitor-agent.service")
             .expect("systemd unit must be removed");
-        let remove_install = script
+        // 脚本现在同时含 launchd / systemd 两个分支,这里只校验 systemd 分支内的顺序:
+        // 先移走 unit 文件,再删安装目录,最后才停进程。
+        let remove_install = script[remove_unit..]
             .find("rm -rf -- \"$INSTALL_DIR\"")
-            .expect("install directory must be removed");
+            .map(|offset| remove_unit + offset)
+            .expect("install directory must be removed in systemd branch");
         let safety_guard = script
             .find("case \"$INSTALL_DIR\" in")
             .expect("install directory must be guarded");
@@ -3880,7 +4115,7 @@ mod tests {
         assert!(script.contains("rm -f -- \"$SCRIPT_PATH\""));
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn self_uninstall_only_accepts_managed_install_directory() {
         assert!(
@@ -3889,6 +4124,44 @@ mod tests {
         for unsafe_dir in ["/", "/opt", "/usr/bin", "/tmp/api-monitor-agent"] {
             assert!(validate_self_uninstall_dir(std::path::Path::new(unsafe_dir)).is_err());
         }
+    }
+
+    #[test]
+    fn launchd_self_update_script_uses_launchctl() {
+        let script = render_self_update_unix_script(
+            std::path::Path::new("/opt/api-monitor-agent/api-monitor-agent"),
+            "https://example.com/agent-darwin-arm64",
+            "deadbeef",
+            "launchd",
+        );
+        assert!(script.contains("SERVICE_KIND='launchd'"));
+        assert!(script.contains("launchctl bootout \"system/$LAUNCHD_LABEL\""));
+        assert!(script.contains("launchctl bootstrap \"system\" \"$LAUNCHD_PLIST\""));
+        assert!(script.contains("launchctl kickstart -k \"system/$LAUNCHD_LABEL\""));
+        assert!(script.contains("shasum -a 256"));
+        assert!(script.contains("/Library/LaunchDaemons/com.apimonitor.agent.plist"));
+    }
+
+    #[test]
+    fn launchd_self_uninstall_removes_plist_before_install_dir() {
+        let script = render_self_uninstall_script(
+            std::path::Path::new("/opt/api-monitor-agent"),
+            std::path::Path::new("/tmp/api-monitor-agent-uninstall-test.sh"),
+            1234,
+            "launchd",
+        );
+        let bootout = script
+            .find("launchctl bootout")
+            .expect("launchd service must be stopped");
+        let remove_plist = script
+            .find("rm -f \"$LAUNCHD_PLIST\"")
+            .expect("launchd plist must be removed");
+        let remove_install = script
+            .find("rm -rf -- \"$INSTALL_DIR\"")
+            .expect("install directory must be removed");
+        assert!(bootout < remove_plist);
+        assert!(remove_plist < remove_install);
+        assert!(script.contains("/Library/LaunchDaemons/com.apimonitor.agent.plist"));
     }
 
     #[test]
