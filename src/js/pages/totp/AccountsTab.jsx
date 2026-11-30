@@ -180,7 +180,7 @@ const AccountsTab = ({
                   {codeParts.map((part, partIndex) => (
                     <span
                       key={`${account.id}-${partIndex}`}
-                      className="min-w-0 flex-1 rounded-md bg-kumo-recessed px-1.5 py-1 text-center text-sm font-semibold leading-none tracking-normal cq-sm:min-w-[4.25rem] cq-sm:flex-none cq-sm:px-2"
+                      className="min-w-0 flex-1 rounded-md bg-kumo-recessed px-1.5 py-1 text-center text-sm font-semibold leading-none cq-sm:min-w-[4.25rem] cq-sm:flex-none cq-sm:px-2"
                     >
                       {part}
                     </span>

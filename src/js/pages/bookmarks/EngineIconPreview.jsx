@@ -45,7 +45,7 @@ export default function EngineIconPreview({ icon, label = '', color = '', size =
   return (
     <span
       className={cx(
-        'flex shrink-0 items-center justify-center rounded-full text-[10px] font-bold',
+        'flex shrink-0 items-center justify-center rounded-full text-[10px] font-semibold',
         // 未填底色时用主题中性色 + 深色文字，避免在浅色主题下白字看不清
         color ? 'text-white' : 'bg-kumo-recessed text-kumo-strong',
         size

@@ -499,7 +499,7 @@ export default function QuickCommandBar({
             ) : (
               <div className="max-h-[26rem] divide-y divide-kumo-line overflow-auto rounded-md border border-kumo-line scrollbar-thin">
                 {historyItems.map(item => (
-                  <div key={item.id} className="group flex min-w-0 items-center gap-2 p-2.5 transition-colors duration-quick hover:bg-kumo-tint/40">
+                  <div key={item.id} className="group flex min-w-0 items-center gap-2 p-2.5 hover:bg-kumo-tint/40">
                     <div className="min-w-0 flex-1">
                       <div className="line-clamp-2 break-all font-mono text-xs leading-5 text-kumo-strong" title={item.rendered_command}>{item.rendered_command}</div>
                       <div className="mt-1.5 flex flex-wrap items-center gap-1.5">

@@ -4,7 +4,7 @@
 import React from 'react';
 
 export default function TileEntry({ leading, name, desc, badge, trailing, onClick, href, title, pad = 'py-1', className = '' }) {
-  const base = `animate-tile-fade-up flex min-w-0 items-center gap-1.5 rounded-md border border-kumo-line/60 px-1.5 ${pad} text-left transition-colors hover:border-brand/60 hover:bg-kumo-tint ${className}`;
+  const base = `animate-tile-fade-up flex min-w-0 items-center gap-1.5 rounded-md border border-kumo-line/60 px-1.5 ${pad} text-left hover:border-brand/60 hover:bg-kumo-tint ${className}`;
   const body = (
     <>
       {leading}
@@ -38,7 +38,7 @@ export default function TileEntry({ leading, name, desc, badge, trailing, onClic
         type="button"
         onClick={onClick}
         title={title || name}
-        className={`animate-tile-fade-up flex min-w-0 items-center gap-1.5 rounded-md border border-kumo-line/60 px-1.5 ${pad} text-left transition-colors hover:border-brand/60 hover:bg-kumo-tint ${className}`}
+        className={`animate-tile-fade-up flex min-w-0 items-center gap-1.5 rounded-md border border-kumo-line/60 px-1.5 ${pad} text-left hover:border-brand/60 hover:bg-kumo-tint ${className}`}
       >
         {body}
       </button>

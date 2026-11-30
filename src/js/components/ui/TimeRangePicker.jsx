@@ -130,7 +130,7 @@ export function TimeRangePicker({ value, onApply, buttonClassName = '', presets 
                     key={s}
                     type="button"
                     onClick={() => applySuggestion(s)}
-                    className="rounded-md border border-kumo-line bg-kumo-base px-2 py-1 text-[11px] text-kumo-default transition-colors hover:border-brand/60 hover:bg-kumo-tint"
+                    className="rounded-md border border-kumo-line bg-kumo-base px-2 py-1 text-[11px] text-kumo-default hover:border-brand/60 hover:bg-kumo-tint"
                   >
                     {s}
                   </button>
@@ -148,7 +148,7 @@ export function TimeRangePicker({ value, onApply, buttonClassName = '', presets 
                   size="xs"
                   variant="ghost"
                   onClick={() => applyMinutes(q.minutes, q.label)}
-                  className="justify-start rounded-md px-2.5 py-1.5 text-left text-xs text-kumo-default transition-colors hover:bg-kumo-tint"
+                  className="justify-start rounded-md px-2.5 py-1.5 text-left text-xs text-kumo-default hover:bg-kumo-tint"
                 >
                   {q.label}
                 </Button>

@@ -6,7 +6,7 @@ import React from 'react';
 
 export default function TileFrame({ title, action, children, className = '' }) {
   return (
-    <div className={`flex h-full min-h-0 select-none flex-col overflow-hidden rounded-lg bg-kumo-base ring ring-kumo-line transition-colors hover:ring-kumo-fill ${className}`}>
+    <div className={`flex h-full min-h-0 select-none flex-col overflow-hidden rounded-lg bg-kumo-base ring ring-kumo-line hover:ring-kumo-fill ${className}`}>
       <div className="tile-header flex h-8 shrink-0 items-center gap-3 px-4">
         <div className="min-w-0 flex-1 truncate text-xs font-medium text-kumo-subtle" title={title}>
           {title}

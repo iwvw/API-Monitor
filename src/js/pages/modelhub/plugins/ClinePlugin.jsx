@@ -153,7 +153,7 @@ export function ClinePlugin() {
                         {login.instructions || '在打开的页面输入授权码并确认'}
                       </span>
                       {login.userCode ? (
-                        <span className="font-mono text-xl font-semibold tracking-widest text-kumo-strong">
+                        <span className="font-mono text-xl font-semibold text-kumo-strong">
                           {login.userCode}
                         </span>
                       ) : null}

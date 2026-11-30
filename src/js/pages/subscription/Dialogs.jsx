@@ -165,7 +165,7 @@ export function SubscriptionDialog({ open, onOpenChange, editingSubscriptionId, 
           <div className="@container min-w-0 text-xs">
               <div className="space-y-4">
                 <section className="space-y-3">
-                  <div className="text-[11px] font-semibold uppercase text-kumo-subtle">基础信息</div>
+                  <div className="text-[11px] font-semibold text-kumo-subtle">基础信息</div>
                   <div className="grid min-w-0 gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(16rem,100%),1fr))]">
                     <div className="min-w-0">
                       <Input size="sm" label="名称" value={subscriptionForm.name} onChange={(e) => setSubscriptionForm((prev) => ({ ...prev, name: e.target.value }))} className="w-full min-w-0" />
@@ -197,7 +197,7 @@ export function NodeDialog({ open, onOpenChange, nodeForm, setNodeForm, saving, 
           <div className="@container min-w-0">
               <div className="space-y-4">
                 <section className="min-w-0 space-y-3">
-                  <div className="text-[11px] font-semibold uppercase text-kumo-subtle">连接信息</div>
+                  <div className="text-[11px] font-semibold text-kumo-subtle">连接信息</div>
                   <div className="grid min-w-0 gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr))]">
                     <Input size="sm" label="节点名称" value={nodeForm.name} onChange={(e) => setNodeForm((prev) => syncNodeForm(prev, 'name', e.target.value))} className="w-full min-w-0" />
                     <Input size="sm" label="协议类型" value={nodeForm.type} onChange={(e) => setNodeForm((prev) => syncNodeForm(prev, 'type', e.target.value))} className="w-full min-w-0" />
@@ -210,7 +210,7 @@ export function NodeDialog({ open, onOpenChange, nodeForm, setNodeForm, saving, 
                 </section>
 
                 <section className="min-w-0 space-y-3 border-t border-kumo-line pt-4">
-                  <div className="text-[11px] font-semibold uppercase text-kumo-subtle">外部节点属性</div>
+                  <div className="text-[11px] font-semibold text-kumo-subtle">外部节点属性</div>
                   <div className="grid min-w-0 items-end gap-3 [grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr))]">
                     <Input size="sm" label="排序" type="number" value={nodeForm.sort_order || 0} onChange={(e) => setNodeForm((prev) => ({ ...prev, sort_order: Number(e.target.value) || 0 }))} className="w-full min-w-0" />
                     <div className="grid min-h-8 min-w-0 gap-3 rounded-md border border-kumo-line bg-kumo-recessed/25 px-3 py-2 cq-sm:grid-cols-2">
@@ -220,7 +220,7 @@ export function NodeDialog({ open, onOpenChange, nodeForm, setNodeForm, saving, 
                 </section>
 
                 <section className="min-w-0 space-y-3 border-t border-kumo-line pt-4">
-                  <div className="text-[11px] font-semibold uppercase text-kumo-subtle">原始配置</div>
+                  <div className="text-[11px] font-semibold text-kumo-subtle">原始配置</div>
                   <div className="grid min-w-0 gap-3">
                     <CodeEditor label="原始节点链接" language="text" minHeight="9rem" value={nodeForm.raw || ''} onChange={(raw) => setNodeForm((prev) => syncNodeForm(prev, 'raw', raw))} />
                     <CodeEditor label="节点配置 JSON" language="json" minHeight="9rem" value={nodeForm.config_json || ''} onChange={(config_json) => setNodeForm((prev) => syncNodeForm(prev, 'config_json', config_json))} />

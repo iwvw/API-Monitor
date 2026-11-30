@@ -162,7 +162,7 @@ export default function ServerSshTerminal(props) {
                             .map(id => sshSessions.find(item => item.id === id)?.name || '终端')
                             .join(' + ')}
                         </span>
-                        <span className="rounded bg-brand/15 px-1 py-0.2 text-[10px] font-bold text-brand">
+                        <span className="rounded bg-brand/15 px-1 py-0.2 text-[10px] font-semibold text-brand">
                           {visibleSessionIds.length}分屏
                         </span>
                       </div>

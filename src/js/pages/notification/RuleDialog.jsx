@@ -238,7 +238,7 @@ export function RuleDialog({
             <div className="overflow-hidden rounded-lg border border-kumo-line bg-kumo-base">
               <div className="h-1 bg-brand" />
               <div className="p-3.5">
-                <div className="text-[9px] font-semibold uppercase text-brand">API Monitor</div>
+                <div className="text-[9px] font-semibold text-brand">API Monitor</div>
                 <div className="mt-1 text-xs font-semibold text-kumo-strong">{templatePreview.title}</div>
                 <div className="mt-3 max-h-36 space-y-1 overflow-y-auto border-l-2 border-brand bg-kumo-recessed/60 px-3 py-2">
                   {(templatePreview.message || '').split('\n').map((line, index) => {

@@ -1251,7 +1251,7 @@ import {
                   <Sidebar.Menu>
                     {channelGroups.map((g) => (
                       <div key={g.key}>
-                        <div className="px-2.5 pb-1 pt-2.5 text-[10px] font-semibold uppercase text-kumo-subtle/70">{g.label}</div>
+                        <div className="px-2.5 pb-1 pt-2.5 text-[10px] font-semibold text-kumo-subtle/70">{g.label}</div>
                         {g.items.map((s) => (
                           <SessionItem
                             key={s.id}
@@ -1523,7 +1523,7 @@ import {
                     <Sidebar.Menu>
                       {channelGroups.map((g) => (
                         <div key={g.key}>
-                          <div className="px-2.5 pb-1 pt-2.5 text-[10px] font-semibold uppercase text-kumo-subtle/70">{g.label}</div>
+                          <div className="px-2.5 pb-1 pt-2.5 text-[10px] font-semibold text-kumo-subtle/70">{g.label}</div>
                           {g.items.map((s) => (
                             <SessionItem
                               key={s.id}

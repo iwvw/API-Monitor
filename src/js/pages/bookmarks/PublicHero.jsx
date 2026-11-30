@@ -188,7 +188,7 @@ export default function PublicHero({
             />
           ) : null}
           <span
-            className={cx('text-3xl font-semibold leading-none tracking-tight sm:text-4xl', textStrong, onBgShadow)}
+            className={cx('text-3xl font-semibold leading-none sm:text-4xl', textStrong, onBgShadow)}
             style={logoUrl ? { display: 'none' } : undefined}
           >
             {siteName || title}

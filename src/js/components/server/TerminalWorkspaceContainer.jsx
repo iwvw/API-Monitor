@@ -209,7 +209,7 @@ function TerminalTreeSplitter({ direction, onResize }) {
   return (
     <div
       onPointerDown={handlePointerDown}
-      className={`group relative z-20 shrink-0 rounded-full transition-colors duration-quick ${
+      className={`group relative z-20 shrink-0 rounded-full ${
         direction === 'h'
           ? 'w-1 cursor-col-resize hover:bg-brand/60'
           : 'h-1 cursor-row-resize hover:bg-brand/60'
