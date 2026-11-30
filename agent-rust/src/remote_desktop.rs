@@ -1,6 +1,6 @@
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
@@ -8,33 +8,40 @@ mod windows_impl {
     use bytes::Bytes;
     use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
     use rand::random;
-    use rtp::codecs::h264::H264Payloader;
-    use rtp::header::Header;
-    use rtp::packet::Packet;
-    use rtp::packetizer::Payloader;
     use serde::Deserialize;
     use serde_json::{json, Value};
-    use webrtc::api::interceptor_registry::register_default_interceptors;
-    use webrtc::api::media_engine::MediaEngine;
-    use webrtc::api::setting_engine::SettingEngine;
-    use webrtc::api::APIBuilder;
-    use webrtc::data_channel::data_channel_message::DataChannelMessage;
-    use webrtc::data_channel::RTCDataChannel;
-    use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
-    use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
-    use webrtc::ice_transport::ice_server::RTCIceServer;
-    use webrtc::ice::network_type::NetworkType;
-    use webrtc::interceptor::registry::Registry;
-    use webrtc::peer_connection::configuration::RTCConfiguration;
-    use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
-    use webrtc::peer_connection::policy::ice_transport_policy::RTCIceTransportPolicy;
-    use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
-    use webrtc::peer_connection::RTCPeerConnection;
-    use webrtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-    use webrtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
-    use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
-    use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
-    use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
+    // webrtc 0.21 把拦截器框架、媒体引擎、RTC 编解码与 RTCP 类型下移到 `rtc`,
+    // 并由 `webrtc::peer_connection` 重新导出其中一部分(PeerConnectionBuilder、
+    // MediaEngine、SettingEngine、RTCConfiguration 等)。这里按名字引入无法从
+    // `webrtc` 直接拿到的底层类型。
+    use rtc::ice::network_type::NetworkType;
+    use rtc::interceptor::{
+        Attribute, Interceptor, Packet as InterceptorPacket, Registry, Slot, StreamInfo,
+        TaggedPacket,
+    };
+    use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
+    use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
+    use rtc::rtcp::payload_feedbacks::receiver_estimated_maximum_bitrate::ReceiverEstimatedMaximumBitrate;
+    use rtc::rtp::codec::h264::H264Payloader;
+    use rtc::rtp::header::Header;
+    use rtc::rtp::packet::Packet;
+    use rtc::rtp::packetizer::Payloader;
+    use rtc::rtp_transceiver::rtp_sender::{
+        RTCRtpCodec, RTCRtpCodingParameters, RTCRtpEncodingParameters, RtpCodecKind,
+    };
+    use rtc::sansio::Protocol;
+    use rtc::shared::error::Error as RtcError;
+    use webrtc::data_channel::{DataChannel, DataChannelEvent};
+    use webrtc::media_stream::track_local::static_rtp::TrackLocalStaticRTP;
+    use webrtc::media_stream::track_local::{TrackLocal, TrackLocalEvent};
+    use webrtc::media_stream::MediaStreamTrack;
+    use webrtc::peer_connection::{
+        MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceCandidateType, RTCIceServer,
+        RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+        RTCSessionDescription, SettingEngineBuilder,
+    };
+    use webrtc::rtp_transceiver::RtpSender;
     use win_native_media::capture::{self, CaptureConfig};
     use win_native_media::encoder::mf_h264::MfH264Encoder;
     use win_native_media::encoder::EncodedSample;
@@ -126,6 +133,11 @@ mod windows_impl {
     /// Interface filter for the remote-desktop ICE agent: keep the real
     /// physical NICs the P2P subsystem would use, and additionally drop
     /// Windows tunnel adapters.
+    ///
+    /// 注意:webrtc 0.21 的 `SettingEngineBuilder` 暂时没有可用的接口过滤入口
+    /// (`with_interface_filter` 在上游仍是 TODO,编译期不可调用),因此该过滤器
+    /// 当前不再挂到 ICE agent 上,仅为单元测试与后续上游补齐后复用而保留。
+    #[allow(dead_code)]
     fn should_use_interface_for_desktop(name: &str) -> bool {
         if !should_count_interface(name) {
             return false;
@@ -306,7 +318,7 @@ mod windows_impl {
     }
 
     struct Session {
-        peer: Arc<RTCPeerConnection>,
+        peer: Arc<dyn PeerConnection>,
         stop: Arc<AtomicBool>,
         worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
         enigo: Arc<Mutex<Option<Enigo>>>,
@@ -392,73 +404,60 @@ mod windows_impl {
             media_engine
                 .register_default_codecs()
                 .map_err(|err| format!("register WebRTC codecs: {err}"))?;
+            // 默认拦截器链(NACK/TWCC/收发报告…)会吞掉入站 RTCP,并在末端放一个
+            // Noop 终止入站 RTCP 路径。这里额外挂一个自定义拦截器,只把 PLI / REMB
+            // 标记为“投递给应用”,于是它们能通过 `TrackLocal::poll` 被读到
+            // (webrtc 0.21 已移除 `rtp_sender.read_rtcp()`)。
             let registry = register_default_interceptors(Registry::new(), &mut media_engine)
                 .map_err(|err| format!("register WebRTC RTP feedback: {err}"))?;
+            let registry = registry.with(
+                Slot::from(14_000),
+                AppRtcpInterceptor {
+                    read_queue: VecDeque::new(),
+                    write_queue: VecDeque::new(),
+                },
+            );
 
             // Network behaviour tuned for direct (non-relayed) connectivity:
-            //  * interface_filter keeps virtual/tunnel adapters (tun/tap/wg/
-            //    tailscale/clash/...) out of ICE. Under a TUN proxy they
-            //    otherwise contribute unroutable host candidates that waste
-            //    connectivity-check time and can drag media into the tunnel.
-            //  * webrtc-rs 0.17 has no ICE-TCP support, so only UDP network
-            //    types are gathered.
+            //  * webrtc-rs 0.21 still has no ICE-TCP support, so only UDP network
+            //    types are gathered. The wildcard UDP bind below yields host
+            //    candidates on the usable interfaces (loopback/link-local are
+            //    skipped by the library).
             //  * tighter ICE timeouts surface a dead path sooner so the
             //    frontend's reconnect logic can act instead of hanging.
-            let mut setting_engine = SettingEngine::default();
-            setting_engine.set_interface_filter(Box::new(should_use_interface_for_desktop));
-            setting_engine.set_network_types(vec![NetworkType::Udp4, NetworkType::Udp6]);
-            setting_engine.set_include_loopback_candidate(false);
-            setting_engine.set_ice_timeouts(
-                Some(Duration::from_secs(5)),
-                Some(Duration::from_secs(10)),
-                // 1 s keep-alives hold NAT bindings open on jittery/proxied links.
-                Some(Duration::from_secs(1)),
-            );
+            //
+            // 注意:0.17 里用 `set_interface_filter` 把 tun/tap/wg/clash 等虚拟网卡
+            // 排除在 ICE 之外;0.21 的 `SettingEngineBuilder` 尚未提供可用的接口
+            // 过滤入口(上游仍是 TODO),因此该过滤能力暂时无法保留。
+            let nat_1to1_ips = if payload.nat_1to1_ips.is_empty() {
+                tuning().nat_1to1_ips.clone()
+            } else {
+                payload.nat_1to1_ips.clone()
+            };
             // 1:1 NAT / public IP advertisement. This is pion's `SetNAT1To1IPs`,
             // which neko exposes as `webrtc.nat1to1`. When the host has a static
             // public address (or a 1:1 DNAT), advertising it as a candidate
             // establishes a direct path without any STUN/hole punching. Values
             // come from the panel payload when present, otherwise from the
             // Agent's API_MONITOR_RD_NAT_1TO1_* environment configuration.
-            let nat_1to1_ips = if payload.nat_1to1_ips.is_empty() {
-                tuning().nat_1to1_ips.clone()
-            } else {
-                payload.nat_1to1_ips.clone()
-            };
+            let mut setting_engine_builder = SettingEngineBuilder::new()
+                .with_network_types(vec![NetworkType::Udp4, NetworkType::Udp6])
+                .with_include_loopback_candidate(false)
+                .with_ice_timeouts(
+                    Some(Duration::from_secs(5)),
+                    Some(Duration::from_secs(10)),
+                    // 1 s keep-alives hold NAT bindings open on jittery/proxied links.
+                    Some(Duration::from_secs(1)),
+                );
             if !nat_1to1_ips.is_empty() {
                 let candidate_type = payload
                     .nat_1to1_candidate_type
                     .unwrap_or(tuning().nat_1to1_candidate_type);
-                setting_engine.set_nat_1to1_ips(nat_1to1_ips, candidate_type);
+                setting_engine_builder =
+                    setting_engine_builder.with_nat_1to1_ips(nat_1to1_ips, candidate_type);
             }
+            let setting_engine = setting_engine_builder.build();
 
-            let api = APIBuilder::new()
-                .with_media_engine(media_engine)
-                .with_interceptor_registry(registry)
-                .with_setting_engine(setting_engine)
-                .build();
-            let ice_servers = payload
-                .ice_servers
-                .into_iter()
-                .map(|item| RTCIceServer {
-                    urls: item.urls,
-                    username: item.username,
-                    credential: item.credential,
-                    ..Default::default()
-                })
-                .collect();
-            let peer = Arc::new(
-                api.new_peer_connection(RTCConfiguration {
-                    ice_servers,
-                    // Gather every candidate type (host/srflx/relay). Relay is
-                    // still preferred to fail loudly rather than silently
-                    // degrade, but direct candidates are what we want.
-                    ice_transport_policy: RTCIceTransportPolicy::All,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|err| format!("create WebRTC peer: {err}"))?,
-            );
             let stop = Arc::new(AtomicBool::new(false));
             let worker = Arc::new(tokio::sync::Mutex::new(None));
             let stream_started = Arc::new(AtomicBool::new(false));
@@ -478,26 +477,106 @@ mod windows_impl {
             ));
             let enigo = Arc::new(Mutex::new(Enigo::new(&Settings::default()).ok()));
             let touch_contact = Arc::new(Mutex::new(None));
-            let video_track = Arc::new(TrackLocalStaticRTP::new(
-                RTCRtpCodecCapability {
-                    mime_type: "video/H264".to_owned(),
-                    clock_rate: 90_000,
-                    sdp_fmtp_line:
-                        "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
-                            .to_owned(),
-                    ..Default::default()
-                },
-                "desktop".to_owned(),
+
+            // H.264 视频轨。webrtc 0.21 的 `TrackLocalStaticRTP` 由 `MediaStreamTrack`
+            // 构造,编解码能力与 SSRC 都挂在编码参数(coding)上;SSRC 由本端选定,
+            // 且必须显式写入每个 RTP 包(0.21 不再替应用改写包头)。
+            let video_ssrc: u32 = random();
+            let video_codec = RTCRtpCodec {
+                mime_type: "video/H264".to_owned(),
+                clock_rate: 90_000,
+                channels: 0,
+                sdp_fmtp_line:
+                    "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f"
+                        .to_owned(),
+                rtcp_feedback: vec![],
+            };
+            let video_track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
                 "api-monitor".to_owned(),
-            ));
+                "desktop".to_owned(),
+                "desktop".to_owned(),
+                RtpCodecKind::Video,
+                vec![RTCRtpEncodingParameters {
+                    rtp_coding_parameters: RTCRtpCodingParameters {
+                        ssrc: Some(video_ssrc),
+                        ..Default::default()
+                    },
+                    codec: video_codec,
+                    ..Default::default()
+                }],
+            )));
+
+            // 事件回调在 `build()` 时就注册,因此处理器必须先于建连构造;
+            // 只有 `add_track` 之后才知道的 `RtpSender` 通过共享槽位回填。
+            let peer_state = Arc::new(Mutex::new(RTCPeerConnectionState::New));
+            let rtp_sender_slot: Arc<tokio::sync::Mutex<Option<Arc<dyn RtpSender>>>> =
+                Arc::new(tokio::sync::Mutex::new(None));
+            let handler = Arc::new(DesktopHandler {
+                session_id: payload.session_id.clone(),
+                outbound: outbound.clone(),
+                stop: stop.clone(),
+                stream_started: stream_started.clone(),
+                force_keyframe: force_keyframe.clone(),
+                remb_limit: remb_limit.clone(),
+                geometry: geometry.clone(),
+                profile: stream_profile.clone(),
+                enigo: enigo.clone(),
+                touch_contact: touch_contact.clone(),
+                video_track: video_track.clone(),
+                video_ssrc,
+                worker: worker.clone(),
+                sessions: self.sessions.clone(),
+                peer_state: peer_state.clone(),
+                rtp_sender: rtp_sender_slot.clone(),
+            });
+
+            let ice_servers = payload
+                .ice_servers
+                .into_iter()
+                .map(|item| RTCIceServer {
+                    urls: item.urls,
+                    username: item.username,
+                    credential: item.credential,
+                })
+                .collect();
+            let config = RTCConfigurationBuilder::new()
+                .with_ice_servers(ice_servers)
+                // Gather every candidate type (host/srflx/relay). Relay is
+                // still preferred to fail loudly rather than silently
+                // degrade, but direct candidates are what we want.
+                .with_ice_transport_policy(RTCIceTransportPolicy::All)
+                .build();
+            let peer: Arc<dyn PeerConnection> = Arc::new(
+                PeerConnectionBuilder::new()
+                    .with_configuration(config)
+                    .with_media_engine(media_engine)
+                    .with_interceptor_registry(registry)
+                    .with_setting_engine(setting_engine)
+                    .with_handler(handler.clone() as Arc<dyn PeerConnectionEventHandler>)
+                    // 通配地址在 0.21 会被展开为“每个可用接口一个 socket”,与 0.17 的
+                    // 通配绑定语义一致,并同时覆盖 IPv4/IPv6。
+                    .with_udp_addrs(vec!["0.0.0.0:0".to_owned(), "[::]:0".to_owned()])
+                    .build()
+                    .await
+                    .map_err(|err| format!("create WebRTC peer: {err}"))?,
+            );
             let rtp_sender = peer
-                .add_track(video_track.clone() as Arc<dyn TrackLocal + Send + Sync>)
+                .add_track(video_track.clone() as Arc<dyn TrackLocal>)
                 .await
                 .map_err(|err| format!("add H.264 video track: {err}"))?;
+            *rtp_sender_slot.lock().await = Some(rtp_sender);
+
+            // 入站 RTCP 反馈(PLI -> 请求关键帧,REMB -> 限制发送码率)。
+            // 0.21 里这些包先被自定义拦截器标记为投递给应用,再经本地轨道的 poll
+            // 事件送达;不再有 `read_rtcp()`。
             let force_keyframe_for_rtcp = force_keyframe.clone();
             let remb_limit_for_rtcp = remb_limit.clone();
+            let track_for_rtcp = video_track.clone();
             tokio::spawn(async move {
-                while let Ok((packets, _)) = rtp_sender.read_rtcp().await {
+                while let Some(event) = track_for_rtcp.poll().await {
+                    let TrackLocalEvent::OnRtcpPacket(packets) = event else {
+                        continue;
+                    };
                     for packet in &packets {
                         if packet
                             .as_any()
@@ -524,200 +603,6 @@ mod windows_impl {
                     }
                 }
             });
-
-            let session_id_for_ice = payload.session_id.clone();
-            let outbound_for_ice = outbound.clone();
-            peer.on_ice_candidate(Box::new(move |candidate| {
-                let session_id = session_id_for_ice.clone();
-                let outbound = outbound_for_ice.clone();
-                Box::pin(async move {
-                    let Some(candidate) = candidate else { return };
-                    if let Ok(candidate) = candidate.to_json() {
-                        emit_signal(
-                            &outbound,
-                            &session_id,
-                            Some(json!({
-                                "kind": "ice",
-                                "candidate": candidate,
-                            })),
-                            None,
-                        )
-                        .await;
-                    }
-                })
-            }));
-
-            let sessions_for_peer_state = self.sessions.clone();
-            let session_id_for_peer_state = payload.session_id.clone();
-            peer.on_peer_connection_state_change(Box::new(move |state| {
-                let sessions = sessions_for_peer_state.clone();
-                let session_id = session_id_for_peer_state.clone();
-                Box::pin(async move {
-                    let Some(delay) = peer_shutdown_delay(state) else {
-                        return;
-                    };
-                    tokio::spawn(async move {
-                        if !delay.is_zero() {
-                            tokio::time::sleep(delay).await;
-                        }
-                        let should_shutdown = {
-                            let sessions = sessions.lock().await;
-                            sessions.get(&session_id).is_some_and(|session| {
-                                matches!(
-                                    session.peer.connection_state(),
-                                    RTCPeerConnectionState::Disconnected
-                                        | RTCPeerConnectionState::Failed
-                                        | RTCPeerConnectionState::Closed
-                                )
-                            })
-                        };
-                        if should_shutdown {
-                            remove_and_shutdown_session(&sessions, &session_id).await;
-                        }
-                    });
-                })
-            }));
-
-            let session_id_for_channel = payload.session_id.clone();
-            let outbound_for_channel = outbound.clone();
-            let stop_for_channel = stop.clone();
-            let stream_started_for_channel = stream_started.clone();
-            let force_keyframe_for_channel = force_keyframe.clone();
-            let remb_limit_for_channel = remb_limit.clone();
-            let geometry_for_channel = geometry.clone();
-            let profile_for_channel = stream_profile.clone();
-            let enigo_for_channel = enigo.clone();
-            let touch_contact_for_channel = touch_contact.clone();
-            let track_for_channel = video_track.clone();
-            let worker_for_channel = worker.clone();
-            let sessions_for_channel = self.sessions.clone();
-            peer.on_data_channel(Box::new(move |channel: Arc<RTCDataChannel>| {
-                let reliable = channel.label() == "remote-desktop";
-                if !reliable && channel.label() != "remote-pointer" {
-                    return Box::pin(async {});
-                }
-                let session_id = session_id_for_channel.clone();
-                let outbound = outbound_for_channel.clone();
-                let stop = stop_for_channel.clone();
-                let stream_started = stream_started_for_channel.clone();
-                let force_keyframe = force_keyframe_for_channel.clone();
-                let remb_limit = remb_limit_for_channel.clone();
-                let geometry = geometry_for_channel.clone();
-                let profile = profile_for_channel.clone();
-                let enigo = enigo_for_channel.clone();
-                let touch_contact = touch_contact_for_channel.clone();
-                let video_track = track_for_channel.clone();
-                let worker = worker_for_channel.clone();
-                let sessions = sessions_for_channel.clone();
-                Box::pin(async move {
-                    let input_enigo = enigo.clone();
-                    let input_geometry = geometry.clone();
-                    let input_profile = profile.clone();
-                    let input_touch_contact = touch_contact.clone();
-                    let input_ack_channel = channel.clone();
-                    let input_ack_sent = Arc::new(AtomicBool::new(false));
-                    channel.on_message(Box::new(move |message: DataChannelMessage| {
-                        let enigo = input_enigo.clone();
-                        let geometry = input_geometry.clone();
-                        let profile = input_profile.clone();
-                        let touch_contact = input_touch_contact.clone();
-                        let ack_channel = input_ack_channel.clone();
-                        let ack_sent = input_ack_sent.clone();
-                        Box::pin(async move {
-                            if message.is_string {
-                                if let Ok(value) = serde_json::from_slice::<Value>(&message.data) {
-                                    let pointer_sequence = pointer_message_sequence(&value);
-                                    if handle_channel_message(
-                                        value,
-                                        &enigo,
-                                        &geometry,
-                                        &profile,
-                                        &touch_contact,
-                                    ) {
-                                        if let Some(sequence) = pointer_sequence {
-                                            if let Some(position) = pointer_position_message(
-                                                &enigo, &geometry, sequence,
-                                            ) {
-                                                let _ = ack_channel.send_text(position).await;
-                                            }
-                                        } else if !ack_sent.swap(true, Ordering::Relaxed) {
-                                            let _ = ack_channel
-                                                .send_text(json!({"type": "input-ack"}).to_string())
-                                                .await;
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                    }));
-
-                    if !reliable {
-                        return;
-                    }
-
-                    let frame_stop = stop.clone();
-                    let frame_started = stream_started.clone();
-                    let frame_geometry = geometry.clone();
-                    let frame_session_id = session_id.clone();
-                    let frame_outbound = outbound.clone();
-                    let frame_track = video_track.clone();
-                    let frame_force_keyframe = force_keyframe.clone();
-                    let frame_remb_limit = remb_limit.clone();
-                    let frame_worker = worker.clone();
-                    let watcher_channel = channel.clone();
-                    let watcher_stop = stop.clone();
-                    channel.on_open(Box::new(move || {
-                        let stop = frame_stop.clone();
-                        let started = frame_started.clone();
-                        let geometry = frame_geometry.clone();
-                        let session_id = frame_session_id.clone();
-                        let outbound = frame_outbound.clone();
-                        let track = frame_track.clone();
-                        let force_keyframe = frame_force_keyframe.clone();
-                        let remb_limit = frame_remb_limit.clone();
-                        let worker = frame_worker.clone();
-                        spawn_clipboard_watcher(watcher_channel.clone(), watcher_stop.clone());
-                        Box::pin(async move {
-                            emit_signal(&outbound, &session_id, None, Some("connected")).await;
-                            if !started.swap(true, Ordering::SeqCst) {
-                                let handle = tokio::spawn(stream_desktop(
-                                    track,
-                                    stop.clone(),
-                                    geometry,
-                                    profile,
-                                    force_keyframe,
-                                    remb_limit,
-                                    outbound,
-                                    session_id,
-                                ));
-                                let mut worker_slot = worker.lock().await;
-                                if stop.load(Ordering::Acquire) {
-                                    drop(worker_slot);
-                                    handle.abort();
-                                } else {
-                                    *worker_slot = Some(handle);
-                                }
-                            }
-                        })
-                    }));
-
-                    let close_stop = stop.clone();
-                    let close_session_id = session_id.clone();
-                    let close_outbound = outbound.clone();
-                    let close_sessions = sessions.clone();
-                    channel.on_close(Box::new(move || {
-                        let stop = close_stop.clone();
-                        let session_id = close_session_id.clone();
-                        let outbound = close_outbound.clone();
-                        let sessions = close_sessions.clone();
-                        Box::pin(async move {
-                            stop.store(true, Ordering::Relaxed);
-                            emit_signal(&outbound, &session_id, None, Some("closed")).await;
-                            remove_and_shutdown_session(&sessions, &session_id).await;
-                        })
-                    }));
-                })
-            }));
 
             self.sessions.lock().await.insert(
                 payload.session_id.clone(),
@@ -808,6 +693,276 @@ mod windows_impl {
         }
     }
 
+    /// 只把应用能处理的入站 RTCP(PLI 关键帧请求、REMB 码率估计)标记为
+    /// `DeliverToApplication`,其余交给拦截器链末端的 Noop 丢弃。
+    ///
+    /// webrtc 0.21 移除了 `RtpSender::read_rtcp()`;要让这些反馈到达应用,
+    /// 必须由应用自带拦截器按包标记,再经 `TrackLocal::poll` 读取。放在链条最靠
+    /// 应用的一侧(14_000),保证之前的拦截器都已看过完整的入站 RTCP。
+    struct AppRtcpInterceptor {
+        read_queue: VecDeque<TaggedPacket>,
+        write_queue: VecDeque<TaggedPacket>,
+    }
+
+    fn is_application_rtcp(packet: &Box<dyn rtc::rtcp::Packet>) -> bool {
+        let payload = packet.as_any();
+        payload.is::<PictureLossIndication>()
+            || payload.is::<ReceiverEstimatedMaximumBitrate>()
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for AppRtcpInterceptor {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = RtcError;
+        type Time = std::time::Instant;
+
+        fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), RtcError> {
+            if let InterceptorPacket::Rtcp(packets) = &msg.message.packet {
+                let wanted: Vec<Box<dyn rtc::rtcp::Packet>> = packets
+                    .iter()
+                    .filter(|packet| is_application_rtcp(packet))
+                    .cloned()
+                    .collect();
+                if wanted.is_empty() {
+                    // 与应用无关的入站 RTCP:拦截器已处理,终止在这里。
+                    return Ok(());
+                }
+                msg.message.packet = InterceptorPacket::Rtcp(wanted);
+                // 入站 RTCP 默认终止在链条末端,只有被标记的包才会投递给应用。
+                msg.message.add(Attribute::DeliverToApplication);
+            }
+            self.read_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.read_queue.pop_front()
+        }
+
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), RtcError> {
+            self.write_queue.push_back(msg);
+            Ok(())
+        }
+
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.write_queue.pop_front()
+        }
+    }
+
+    impl Interceptor for AppRtcpInterceptor {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    /// webrtc 0.21 的 `PeerConnectionEventHandler`:一次会话对应一个处理器,捕获该
+    /// 会话的共享状态,在回调里完成 ICE 候选广播、连接状态处理与数据通道事件泵。
+    struct DesktopHandler {
+        session_id: String,
+        outbound: OutboundQueues,
+        stop: Arc<AtomicBool>,
+        stream_started: Arc<AtomicBool>,
+        force_keyframe: Arc<AtomicBool>,
+        remb_limit: Arc<AtomicU32>,
+        geometry: Arc<Mutex<DesktopGeometry>>,
+        profile: Arc<Mutex<StreamProfile>>,
+        enigo: Arc<Mutex<Option<Enigo>>>,
+        touch_contact: Arc<Mutex<Option<ActiveTouchContact>>>,
+        video_track: Arc<TrackLocalStaticRTP>,
+        video_ssrc: u32,
+        worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        sessions: Arc<tokio::sync::Mutex<HashMap<String, Session>>>,
+        peer_state: Arc<Mutex<RTCPeerConnectionState>>,
+        rtp_sender: Arc<tokio::sync::Mutex<Option<Arc<dyn RtpSender>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for DesktopHandler {
+        async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+            if let Ok(candidate) = event.candidate.to_json() {
+                emit_signal(
+                    &self.outbound,
+                    &self.session_id,
+                    Some(json!({"kind": "ice", "candidate": candidate})),
+                    None,
+                )
+                .await;
+            }
+        }
+
+        async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+            if let Ok(mut current) = self.peer_state.lock() {
+                *current = state;
+            }
+            // 0.21 的 `PeerConnection` 没有 `connection_state()` 读取口,因此把最新
+            // 状态自行缓存,延迟关闭前再读它判断是否已恢复(等价于 0.17 的语义)。
+            let Some(delay) = peer_shutdown_delay(state) else {
+                return;
+            };
+            let sessions = self.sessions.clone();
+            let session_id = self.session_id.clone();
+            let peer_state = self.peer_state.clone();
+            tokio::spawn(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let current = peer_state
+                    .lock()
+                    .map(|state| *state)
+                    .unwrap_or(RTCPeerConnectionState::New);
+                if matches!(
+                    current,
+                    RTCPeerConnectionState::Disconnected
+                        | RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Closed
+                ) {
+                    remove_and_shutdown_session(&sessions, &session_id).await;
+                }
+            });
+        }
+
+        async fn on_data_channel(&self, channel: Arc<dyn DataChannel>) {
+            let session_id = self.session_id.clone();
+            let outbound = self.outbound.clone();
+            let stop = self.stop.clone();
+            let stream_started = self.stream_started.clone();
+            let force_keyframe = self.force_keyframe.clone();
+            let remb_limit = self.remb_limit.clone();
+            let geometry = self.geometry.clone();
+            let profile = self.profile.clone();
+            let enigo = self.enigo.clone();
+            let touch_contact = self.touch_contact.clone();
+            let video_track = self.video_track.clone();
+            let video_ssrc = self.video_ssrc;
+            let worker = self.worker.clone();
+            let sessions = self.sessions.clone();
+            let rtp_sender = self.rtp_sender.clone();
+            // 事件在独立任务里按顺序泵出,替代 0.17 的 on_message/on_open/on_close 回调。
+            // 处理器回调本身运行在 PeerConnection 驱动任务上,直接 `await`
+            // `label()`/`poll()`(都会回环请求驱动)会死锁,因此必须先 spawn。
+            tokio::spawn(async move {
+                let Ok(label) = channel.label().await else {
+                    return;
+                };
+                let reliable = label == "remote-desktop";
+                if !reliable && label != "remote-pointer" {
+                    return;
+                }
+                let ack_sent = Arc::new(AtomicBool::new(false));
+                while let Some(event) = channel.poll().await {
+                    match event {
+                        DataChannelEvent::OnMessage(message) => {
+                            if !message.is_string {
+                                continue;
+                            }
+                            let Ok(value) = serde_json::from_slice::<Value>(&message.data) else {
+                                continue;
+                            };
+                            let pointer_sequence = pointer_message_sequence(&value);
+                            if !handle_channel_message(
+                                value,
+                                &enigo,
+                                &geometry,
+                                &profile,
+                                &touch_contact,
+                            ) {
+                                continue;
+                            }
+                            if let Some(sequence) = pointer_sequence {
+                                if let Some(position) =
+                                    pointer_position_message(&enigo, &geometry, sequence)
+                                {
+                                    let _ = channel.send_text(&position).await;
+                                }
+                            } else if !ack_sent.swap(true, Ordering::Relaxed) {
+                                let _ = channel
+                                    .send_text(&json!({"type": "input-ack"}).to_string())
+                                    .await;
+                            }
+                        }
+                        DataChannelEvent::OnOpen => {
+                            if !reliable {
+                                continue;
+                            }
+                            spawn_clipboard_watcher(channel.clone(), stop.clone());
+                            emit_signal(&outbound, &session_id, None, Some("connected")).await;
+                            if !stream_started.swap(true, Ordering::SeqCst) {
+                                let sender = rtp_sender.lock().await.clone();
+                                let payload_type = match sender {
+                                    Some(sender) => negotiated_h264_payload_type(&sender).await,
+                                    None => None,
+                                };
+                                let Some(payload_type) = payload_type else {
+                                    emit_signal(
+                                        &outbound,
+                                        &session_id,
+                                        Some(json!({
+                                            "kind": "error",
+                                            "message": "no negotiated H.264 payload type",
+                                        })),
+                                        Some("error"),
+                                    )
+                                    .await;
+                                    continue;
+                                };
+                                let handle = tokio::spawn(stream_desktop(
+                                    video_track.clone(),
+                                    stop.clone(),
+                                    geometry.clone(),
+                                    profile.clone(),
+                                    force_keyframe.clone(),
+                                    remb_limit.clone(),
+                                    outbound.clone(),
+                                    session_id.clone(),
+                                    video_ssrc,
+                                    payload_type,
+                                ));
+                                let mut worker_slot = worker.lock().await;
+                                if stop.load(Ordering::Acquire) {
+                                    drop(worker_slot);
+                                    handle.abort();
+                                } else {
+                                    *worker_slot = Some(handle);
+                                }
+                            }
+                        }
+                        DataChannelEvent::OnClose => {
+                            if reliable {
+                                stop.store(true, Ordering::Relaxed);
+                                emit_signal(&outbound, &session_id, None, Some("closed")).await;
+                                remove_and_shutdown_session(&sessions, &session_id).await;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
+
+    /// 解析协商后的 H.264 发送 payload type。SDP 里的 PT 由浏览器 offer 决定,
+    /// 必须用它给 RTP 包头赋值,否则 `write_rtp` 会以「payload type 未协商」拒绝整帧。
+    async fn negotiated_h264_payload_type(sender: &Arc<dyn RtpSender>) -> Option<u8> {
+        let parameters = sender.get_parameters().await.ok()?;
+        let codecs = &parameters.rtp_parameters.codecs;
+        codecs
+            .iter()
+            .find(|codec| {
+                codec.rtp_codec.mime_type.eq_ignore_ascii_case("video/H264")
+                    && codec.rtp_codec.sdp_fmtp_line.contains("profile-level-id=42e01f")
+                    && codec.rtp_codec.sdp_fmtp_line.contains("packetization-mode=1")
+            })
+            .or_else(|| {
+                codecs
+                    .iter()
+                    .find(|codec| codec.rtp_codec.mime_type.eq_ignore_ascii_case("video/H264"))
+            })
+            .map(|codec| codec.payload_type)
+    }
+
     fn peer_shutdown_delay(state: RTCPeerConnectionState) -> Option<Duration> {
         match state {
             RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => Some(Duration::ZERO),
@@ -872,6 +1027,8 @@ mod windows_impl {
         remb_limit: Arc<AtomicU32>,
         outbound: OutboundQueues,
         session_id: String,
+        video_ssrc: u32,
+        payload_type: u8,
     ) {
         let (sample_tx, mut sample_rx) = tokio::sync::mpsc::channel(tuning().queue_depth);
         let capture_stop = stop.clone();
@@ -905,8 +1062,11 @@ mod windows_impl {
                 Ok(packets) => packets,
                 Err(_) => break,
             };
-            for packet in packets {
-                if track.write_rtp(&packet).await.is_err() {
+            for mut packet in packets {
+                // 0.21 不再替应用改写包头:SSRC 与协商出的 payload type 必须显式写入。
+                packet.header.ssrc = video_ssrc;
+                packet.header.payload_type = payload_type;
+                if track.write_rtp(packet).await.is_err() {
                     stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -1497,8 +1657,8 @@ mod windows_impl {
                         marker: index == last,
                         sequence_number: *sequence_number,
                         timestamp,
-                        // TrackLocalStaticRTP replaces both values with the
-                        // codec negotiated for the active WebRTC binding.
+                        // 占位:由 `stream_desktop` 用本端 SSRC 与协商出的
+                        // payload type 覆盖(0.21 不再替应用改写包头)。
                         payload_type: 0,
                         ssrc: 0,
                         ..Default::default()
@@ -1890,7 +2050,7 @@ mod windows_impl {
     /// Watch the clipboard sequence counter and push text changes to the peer
     /// over the control channel. Runs until `stop` is set; the loop suppresses
     /// echoes of text this side just wrote (`last_sent` dedup).
-    fn spawn_clipboard_watcher(channel: Arc<RTCDataChannel>, stop: Arc<AtomicBool>) {
+    fn spawn_clipboard_watcher(channel: Arc<dyn DataChannel>, stop: Arc<AtomicBool>) {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(500));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1918,7 +2078,7 @@ mod windows_impl {
                 // session ending and stop watching (the peer teardown also
                 // sets `stop`).
                 if channel
-                    .send_text(json!({"type": "clipboard", "text": text}).to_string())
+                    .send_text(&json!({"type": "clipboard", "text": text}).to_string())
                     .await
                     .is_err()
                 {

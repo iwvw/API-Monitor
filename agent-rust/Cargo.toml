@@ -1,6 +1,6 @@
 [package]
 name = "api-monitor-agent"
-version = "0.6.60"
+version = "0.6.61"
 edition = "2021"
 
 [dependencies]
@@ -42,8 +42,13 @@ bytes = "1.10"
 encoding_rs = "0.8"
 enigo = { version = "0.6.1", default-features = false, features = ["platform_specific"] }
 rand = "0.8"
-rtp = "0.17.2"
-webrtc = "0.17.2"
+# webrtc 0.21 把大量类型(拦截器 trait、媒体引擎、RTC 编解码类型)放在底层的
+# `rtc` crate 里,自定义 RTCP 拦截器和 MediaStreamTrack 组装必须按名字引用它,
+# 而它是 webrtc 的私有传递依赖,不能直接使用,因此显式声明。
+rtc = { version = "0.21.2", default-features = false }
+# `PeerConnectionEventHandler` 由 `#[async_trait]` 定义,实现它需要同名宏。
+async-trait = "0.1"
+webrtc = "0.21.2"
 win-native-media = { version = "0.1.1", path = "vendor/win-native-media-0.1.1" }
 nvenc = { version = "0.1.0", path = "vendor/nvenc-0.1.0" }
 windows = { version = "0.62", features = [
