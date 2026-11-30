@@ -3,6 +3,9 @@ export function normalizeAgentInstallOs(osType = 'linux') {
   if (value === 'win' || value === 'windows' || value === 'powershell') {
     return 'win';
   }
+  if (value === 'macos' || value === 'mac' || value === 'osx' || value === 'darwin') {
+    return 'macos';
+  }
   return 'linux';
 }
 
@@ -39,8 +42,12 @@ export function buildAgentInstallCommand(options = {}) {
 
 export function getAgentInstallExecutionHint(osType = 'linux') {
   if (isWindowsAgentInstallOs(osType)) {
-    return '请在 Windows PowerShell 中执行（勿用 CMD/bash/zsh）。';
+    return '请在 Windows PowerShell 中执行(勿用 CMD/bash/zsh)。';
   }
 
-  return '请在 Linux/macOS 终端中执行（勿用 PowerShell）。';
+  if (normalizeAgentInstallOs(osType) === 'macos') {
+    return '请在 macOS「终端」中执行(勿用 PowerShell;首次安装需要 sudo 权限)。';
+  }
+
+  return '请在 Linux 终端中执行(勿用 PowerShell)。';
 }

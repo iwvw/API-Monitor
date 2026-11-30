@@ -33,7 +33,7 @@ import {
   TRAFFIC_CYCLE_OPTIONS,
   DOCKER_LOG_TAIL_ITEMS,
 } from './serverHelpers.js';
-import { isWindowsAgentInstallOs, getAgentInstallExecutionHint } from '../../modules/agentInstall.js';
+import { isWindowsAgentInstallOs, normalizeAgentInstallOs, getAgentInstallExecutionHint } from '../../modules/agentInstall.js';
 import { getFlagCountry } from './utils.js';
 import { TOOL_TABS_PROPS } from '../../modules/kumoTabs.js';
 
@@ -69,6 +69,13 @@ function UpgradeHostLogCard({ hostLabel, statusLabel, badgeVariant, lines = [], 
       </div>
     </div>
   );
+}
+
+function resolveQuickDeployInstallCommand(result, osType) {
+  if (!result) return '';
+  if (isWindowsAgentInstallOs(osType)) return result.winInstallCommand || '';
+  if (normalizeAgentInstallOs(osType) === 'macos') return result.macInstallCommand || '';
+  return result.installCommand || '';
 }
 
 export default function ServerModals(props) {
@@ -713,16 +720,15 @@ export default function ServerModals(props) {
                         value={agentInstallOS}
                         onValueChange={setAgentInstallOS}
                         items={[
-                          { value: 'linux', label: 'Linux / macOS' },
+                          { value: 'linux', label: 'Linux' },
+                          { value: 'macos', label: 'macOS' },
                           { value: 'win', label: 'Windows PowerShell' },
                         ]}
                       />
                       <ClipboardText
                         size="sm"
                         text={
-                          isWindowsAgentInstallOs(agentInstallOS)
-                            ? quickDeployResult.winInstallCommand || ''
-                            : quickDeployResult.installCommand || ''
+                          resolveQuickDeployInstallCommand(quickDeployResult, agentInstallOS)
                         }
                         className="w-full"
                         tooltip={{ text: '复制命令', copiedText: '安装命令已复制', side: 'top' }}
@@ -964,9 +970,10 @@ export default function ServerModals(props) {
                 <div className="flex min-w-0 flex-col gap-3">
                   <div className="font-semibold text-kumo-subtle">安装命令</div>
                   {[
-                    { os: 'linux', label: 'Linux / macOS', binary: 'agent-linux-amd64', downloadLabel: 'Linux x64' },
-                    { os: 'win', label: 'Windows', binary: 'agent-windows-amd64.exe', downloadLabel: 'Windows x64' },
-                  ].map(({ os, label, binary, downloadLabel }) => (
+                    { os: 'linux', label: 'Linux' },
+                    { os: 'macos', label: 'macOS' },
+                    { os: 'win', label: 'Windows' },
+                  ].map(({ os, label }) => (
                     <div
                       key={os}
                       className="flex min-w-0 flex-col gap-2 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3"
@@ -984,7 +991,7 @@ export default function ServerModals(props) {
                   <div className="flex min-w-0 flex-col gap-2 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3">
                     <div className="flex items-center justify-between gap-2">
                       <div className="text-xs font-semibold text-kumo-strong">手动安装</div>
-                      <div className="flex shrink-0 items-center gap-2">
+                      <div className="flex flex-wrap shrink-0 items-center gap-2">
                         <LinkButton
                           size="sm"
                           variant="secondary"
@@ -995,6 +1002,28 @@ export default function ServerModals(props) {
                           icon={<Download className="h-3.5 w-3.5" />}
                         >
                           下载 Linux x64 Agent
+                        </LinkButton>
+                        <LinkButton
+                          size="sm"
+                          variant="secondary"
+                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-darwin-arm64`}
+                          target="_blank"
+                          rel="noreferrer"
+                          external
+                          icon={<Download className="h-3.5 w-3.5" />}
+                        >
+                          下载 macOS arm64 Agent
+                        </LinkButton>
+                        <LinkButton
+                          size="sm"
+                          variant="secondary"
+                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-darwin-amd64`}
+                          target="_blank"
+                          rel="noreferrer"
+                          external
+                          icon={<Download className="h-3.5 w-3.5" />}
+                        >
+                          下载 macOS x64 Agent
                         </LinkButton>
                         <LinkButton
                           size="sm"
@@ -1011,7 +1040,7 @@ export default function ServerModals(props) {
                     </div>
                     {agentModalData.agentKey && (
                       <>
-                        <div className="text-[10px] text-kumo-subtle">Linux / macOS</div>
+                        <div className="text-[10px] text-kumo-subtle">Linux</div>
                         <ClipboardText
                           size="sm"
                           text={`chmod +x agent-linux-amd64 && ./agent-linux-amd64 service install --url ${getAgentBaseApiUrl()} --key ${agentModalData.agentKey}`}

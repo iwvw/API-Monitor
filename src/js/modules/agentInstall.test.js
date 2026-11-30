@@ -17,10 +17,17 @@ describe('normalizeAgentInstallOs', () => {
     expect(normalizeAgentInstallOs('POWER-SHELL')).toBe('linux');
   });
 
+  it('maps macOS aliases to macos', () => {
+    expect(normalizeAgentInstallOs('macos')).toBe('macos');
+    expect(normalizeAgentInstallOs('macOS')).toBe('macos');
+    expect(normalizeAgentInstallOs('mac')).toBe('macos');
+    expect(normalizeAgentInstallOs('darwin')).toBe('macos');
+    expect(normalizeAgentInstallOs('osx')).toBe('macos');
+  });
+
   it('defaults everything else to linux', () => {
     expect(normalizeAgentInstallOs('linux')).toBe('linux');
     expect(normalizeAgentInstallOs('Linux')).toBe('linux');
-    expect(normalizeAgentInstallOs('macos')).toBe('linux');
     expect(normalizeAgentInstallOs('')).toBe('linux');
     expect(normalizeAgentInstallOs()).toBe('linux');
     expect(normalizeAgentInstallOs(null)).toBe('linux');
@@ -35,6 +42,7 @@ describe('isWindowsAgentInstallOs', () => {
 
   it('returns false otherwise', () => {
     expect(isWindowsAgentInstallOs('linux')).toBe(false);
+    expect(isWindowsAgentInstallOs('macos')).toBe(false);
     expect(isWindowsAgentInstallOs('')).toBe(false);
     expect(isWindowsAgentInstallOs()).toBe(false);
   });
@@ -71,6 +79,9 @@ describe('buildAgentInstallEndpoint', () => {
     const agentKey = 'k';
     expect(buildAgentInstallEndpoint({ baseUrl: 'https://example.com', serverId, agentKey, osType: 'POWERSHELL' })).toBe(
       `https://example.com/api/server/agent/install/win/${serverId}/${agentKey}?protocol=https`,
+    );
+    expect(buildAgentInstallEndpoint({ baseUrl: 'https://example.com', serverId, agentKey, osType: 'darwin' })).toBe(
+      `https://example.com/api/server/agent/install/macos/${serverId}/${agentKey}?protocol=https`,
     );
   });
 
@@ -109,6 +120,13 @@ describe('buildAgentInstallCommand', () => {
     );
   });
 
+  it('builds the curl command for macOS', () => {
+    const options = { baseUrl: 'https://example.com', serverId: 's', agentKey: 'k', osType: 'macos' };
+    expect(buildAgentInstallCommand(options)).toBe(
+      `curl -fsSL https://example.com/api/server/agent/install/macos/${options.serverId}/${options.agentKey}?protocol=https | bash`,
+    );
+  });
+
   it('builds the curl command otherwise', () => {
     const options = { baseUrl: 'https://example.com', serverId: 's', agentKey: 'k' };
     expect(buildAgentInstallCommand(options)).toBe(
@@ -119,11 +137,17 @@ describe('buildAgentInstallCommand', () => {
 
 describe('getAgentInstallExecutionHint', () => {
   it('suggests PowerShell for windows', () => {
-    expect(getAgentInstallExecutionHint('powershell')).toBe('请在 Windows PowerShell 中执行（勿用 CMD/bash/zsh）。');
+    expect(getAgentInstallExecutionHint('powershell')).toBe('请在 Windows PowerShell 中执行(勿用 CMD/bash/zsh)。');
   });
 
-  it('suggests a unix terminal otherwise', () => {
-    expect(getAgentInstallExecutionHint()).toBe('请在 Linux/macOS 终端中执行（勿用 PowerShell）。');
-    expect(getAgentInstallExecutionHint('linux')).toBe('请在 Linux/macOS 终端中执行（勿用 PowerShell）。');
+  it('suggests the macOS terminal for macOS', () => {
+    expect(getAgentInstallExecutionHint('macos')).toBe(
+      '请在 macOS「终端」中执行(勿用 PowerShell;首次安装需要 sudo 权限)。',
+    );
+  });
+
+  it('suggests a Linux terminal otherwise', () => {
+    expect(getAgentInstallExecutionHint()).toBe('请在 Linux 终端中执行(勿用 PowerShell)。');
+    expect(getAgentInstallExecutionHint('linux')).toBe('请在 Linux 终端中执行(勿用 PowerShell)。');
   });
 });

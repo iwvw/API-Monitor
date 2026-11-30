@@ -82,7 +82,7 @@ import {
   buildAgentInstallCommand,
   buildAgentInstallEndpoint,
   getAgentInstallExecutionHint,
-  isWindowsAgentInstallOs,
+  normalizeAgentInstallOs,
 } from '../modules/agentInstall.js';
 import {
   areRealtimeValuesEqual,
@@ -2484,9 +2484,10 @@ function ServerPage() {
   const getAgentInstallCommand = (osType = agentInstallOS) => {
     if (!agentModalData) return '';
     if (!agentModalData.agentKey) {
-      return isWindowsAgentInstallOs(osType)
-        ? agentModalData.winInstallCommand || ''
-        : agentModalData.installCommand || '';
+      const normalizedOs = normalizeAgentInstallOs(osType);
+      if (normalizedOs === 'win') return agentModalData.winInstallCommand || '';
+      if (normalizedOs === 'macos') return agentModalData.macInstallCommand || '';
+      return agentModalData.installCommand || '';
     }
 
     return buildAgentInstallCommand({
