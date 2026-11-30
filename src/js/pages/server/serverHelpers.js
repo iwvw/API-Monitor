@@ -1464,6 +1464,6 @@ export const getContainerAutoUpdateBadge = result => {
   if (result.status === 'failed')
     return { variant: 'error', label: '自动更新失败', title: result.message || '' };
   if (result.status === 'up-to-date')
-    return { variant: 'neutral', label: '自动·已最新', title: result.message || '' };
+    return { variant: 'neutral', label: '自动', title: result.message || '' };
   return { variant: 'neutral', label: '自动·跳过', title: result.message || '' };
 };

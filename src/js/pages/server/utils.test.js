@@ -55,7 +55,7 @@ describe('getContainerAutoUpdateBadge', () => {
   it('按结果状态映射徽标', () => {
     expect(getContainerAutoUpdateBadge({ status: 'updated' }).variant).toBe('success');
     expect(getContainerAutoUpdateBadge({ status: 'failed' }).variant).toBe('error');
-    expect(getContainerAutoUpdateBadge({ status: 'up-to-date' }).label).toBe('自动·已最新');
+    expect(getContainerAutoUpdateBadge({ status: 'up-to-date' }).label).toBe('自动');
     expect(getContainerAutoUpdateBadge({ status: 'skipped' }).label).toBe('自动·跳过');
   });
 });
