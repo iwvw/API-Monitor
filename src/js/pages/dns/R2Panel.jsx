@@ -60,7 +60,7 @@ function R2Panel({
   deleteR2Object,
 }) {
   return (
-    <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 gap-3 cq-lg:grid-cols-[18rem_minmax(0,1fr)]">
+    <div className="grid min-h-0 min-w-0 flex-1 grid-cols-1 gap-3 cq-lg:grid-rows-[minmax(0,calc(100dvh-144px))] cq-lg:grid-cols-[18rem_minmax(0,1fr)]">
       <AppCard padding="sm" className="flex min-h-0 flex-col gap-3 cq-lg:h-full">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
