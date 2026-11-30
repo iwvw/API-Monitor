@@ -1519,7 +1519,7 @@ function PaasPage() {
   };
 
   const updateAllFlyAppsImage = async (account) => {
-    if (!(await dialog.confirm(`为 Fly.io 账号 "${account.name}" 下的所有应用批量更新最新镜像？`))) return;
+    if (!(await dialog.confirm(`为 Fly.io 账号 "${account.name}" 下的所有应用保留当前镜像引用并重新部署(拉取当前 tag 的最新 digest)？`))) return;
     toast.info('正在提交批量更新，请稍候...', { isManual: true });
     try {
       const response = await fetch(`/api/flyio/accounts/${account.id}/update-all-images`, {
