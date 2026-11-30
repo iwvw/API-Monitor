@@ -2377,12 +2377,16 @@ fn take_upgrade_status_file() -> Option<serde_json::Value> {
 /// 脚本据此选择停服、装二进制、重启的方式(脚本会读到 SERVICE_KIND 变量)。
 #[cfg(target_os = "macos")]
 const SERVICE_KIND: &str = "launchd";
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 const SERVICE_KIND: &str = "systemd";
 
 /// macOS LaunchDaemon 约定:label 与 plist 路径。安装脚本、Agent 自更新 / 自卸载
 /// 脚本以及 CLI `install` / `uninstall` 必须共用同一份,否则会各写各的 plist。
+/// 这几个常量只在 non-Windows 的脚本渲染路径里使用,Windows 构建下必须一并排除,
+/// 否则 `-D warnings` 会把 dead_code 变成编译错误。
+#[cfg(not(target_os = "windows"))]
 const MACOS_LAUNCHD_LABEL: &str = "com.apimonitor.agent";
+#[cfg(not(target_os = "windows"))]
 const MACOS_LAUNCHD_PLIST: &str = "/Library/LaunchDaemons/com.apimonitor.agent.plist";
 
 fn schedule_self_update(download_url: &str, expected_sha256: &str) -> Result<(), String> {
@@ -4126,6 +4130,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn launchd_self_update_script_uses_launchctl() {
         let script = render_self_update_unix_script(
@@ -4142,6 +4147,7 @@ mod tests {
         assert!(script.contains("/Library/LaunchDaemons/com.apimonitor.agent.plist"));
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn launchd_self_uninstall_removes_plist_before_install_dir() {
         let script = render_self_uninstall_script(
