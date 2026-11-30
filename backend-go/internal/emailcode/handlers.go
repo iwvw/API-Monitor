@@ -146,8 +146,8 @@ func (s *Service) handleDomains(w http.ResponseWriter, r *http.Request) {
 	response.OK(w, map[string]interface{}{"domains": domains})
 }
 
-// handleMessages 查询收件箱列表。
-// GET /api/emailcode/messages?mailbox=&domain=&fromDomain=&includeConsumed=1&limit=50
+// handleMessages 查询收件箱列表(按 id DESC 分页,返回 total 供翻页)。
+// GET /api/emailcode/messages?mailbox=&domain=&fromDomain=&includeConsumed=1&limit=50&offset=0
 func (s *Service) handleMessages(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		response.Error(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -158,12 +158,13 @@ func (s *Service) handleMessages(w http.ResponseWriter, r *http.Request) {
 	fromDomain := strings.TrimSpace(r.URL.Query().Get("fromDomain"))
 	includeConsumed := r.URL.Query().Get("includeConsumed") == "1"
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	messages, err := s.ListFiltered(r.Context(), mailbox, domain, fromDomain, includeConsumed, limit)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	messages, total, err := s.ListPageFiltered(r.Context(), mailbox, domain, fromDomain, includeConsumed, limit, offset)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	response.OK(w, map[string]interface{}{"messages": messages})
+	response.OK(w, map[string]interface{}{"messages": messages, "total": total})
 }
 
 // handleClear 清理邮件：onlyConsumed=1 只删已消费的。

@@ -50,6 +50,30 @@ func TestIngestAndList(t *testing.T) {
 	}
 }
 
+func TestListPageFilteredPagingAndTotal(t *testing.T) {
+	s := newTestService(t)
+	ctx := context.Background()
+	for i := 1; i <= 5; i++ {
+		if _, err := s.Ingest(ctx, Message{Mailbox: "page@x.com", Subject: fmt.Sprintf("m%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page1, total, err := s.ListPageFiltered(ctx, "page@x.com", "", "", false, 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 5 || len(page1) != 2 || page1[0].Subject != "m5" || page1[1].Subject != "m4" {
+		t.Fatalf("第一页应为最新 2 封(m5,m4)且 total=5,得到 total=%d %+v", total, page1)
+	}
+	page3, total3, err := s.ListPageFiltered(ctx, "page@x.com", "", "", false, 2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total3 != 5 || len(page3) != 1 || page3[0].Subject != "m1" {
+		t.Fatalf("第三页(offset=4)应只剩 m1 且 total=5,得到 total=%d %+v", total3, page3)
+	}
+}
+
 func TestIngestDeduplicatesByMessageID(t *testing.T) {
 	s := newTestService(t)
 	ctx := context.Background()

@@ -344,6 +344,33 @@ func (s *Service) List(ctx context.Context, mailbox string, includeConsumed bool
 	return s.ListFiltered(ctx, mailbox, "", "", includeConsumed, limit)
 }
 
+// emailListColumns 是收件箱列表共用的列集合(Raw 不在列表返回,避免响应过大)。
+const emailListColumns = `id, message_id, mailbox, domain, sender, from_domain, subject, snippet, text_body, received_at, COALESCE(consumed_at, ''), consumed_by`
+
+// emailListWhere 构造收件箱列表过滤条件,供 ListFiltered / ListPageFiltered 共用,
+// 保证两条路径口径一致。
+func emailListWhere(mailbox, domain, fromDomain string, includeConsumed bool) (string, []interface{}) {
+	where := ` WHERE 1 = 1`
+	args := []interface{}{}
+	if mailbox != "" {
+		where += ` AND lower(mailbox) = ?`
+		args = append(args, mailboxKey(mailbox))
+	}
+	if domain != "" {
+		where += ` AND lower(domain) = ?`
+		args = append(args, strings.ToLower(strings.TrimSpace(domain)))
+	}
+	if fromDomain != "" {
+		d := strings.ToLower(strings.TrimSpace(fromDomain))
+		where += ` AND (lower(from_domain) = ? OR lower(from_domain) LIKE ?)`
+		args = append(args, d, "%."+d)
+	}
+	if !includeConsumed {
+		where += ` AND consumed_at IS NULL`
+	}
+	return where, args
+}
+
 // ListFiltered 在 List 的基础上增加 domain(收件域名,精确)与 fromDomain(发件人
 // 域名,支持后缀匹配,便于用主域命中子域)过滤,与 Wait/findMatch 的口径保持一致。
 func (s *Service) ListFiltered(ctx context.Context, mailbox, domain, fromDomain string, includeConsumed bool, limit int) ([]Message, error) {
@@ -355,26 +382,8 @@ func (s *Service) ListFiltered(ctx context.Context, mailbox, domain, fromDomain 
 		return nil, err
 	}
 	defer db.Close()
-	query := `SELECT id, message_id, mailbox, domain, sender, from_domain, subject, snippet, text_body, received_at, COALESCE(consumed_at, ''), consumed_by
-		FROM emailcode_messages WHERE 1 = 1`
-	args := []interface{}{}
-	if mailbox != "" {
-		query += ` AND lower(mailbox) = ?`
-		args = append(args, mailboxKey(mailbox))
-	}
-	if domain != "" {
-		query += ` AND lower(domain) = ?`
-		args = append(args, strings.ToLower(strings.TrimSpace(domain)))
-	}
-	if fromDomain != "" {
-		query += ` AND (lower(from_domain) = ? OR lower(from_domain) LIKE ?)`
-		d := strings.ToLower(strings.TrimSpace(fromDomain))
-		args = append(args, d, "%."+d)
-	}
-	if !includeConsumed {
-		query += ` AND consumed_at IS NULL`
-	}
-	query += ` ORDER BY id DESC LIMIT ?`
+	where, args := emailListWhere(mailbox, domain, fromDomain, includeConsumed)
+	query := `SELECT ` + emailListColumns + ` FROM emailcode_messages` + where + ` ORDER BY id DESC LIMIT ?`
 	args = append(args, limit)
 	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -390,6 +399,43 @@ func (s *Service) ListFiltered(ctx context.Context, mailbox, domain, fromDomain 
 		out = append(out, msg)
 	}
 	return out, rows.Err()
+}
+
+// ListPageFiltered 与 ListFiltered 同过滤条件,但按 id DESC 分页(limit + offset),
+// 并返回满足条件的邮件总数,供面板收件箱翻页使用。
+func (s *Service) ListPageFiltered(ctx context.Context, mailbox, domain, fromDomain string, includeConsumed bool, limit, offset int) ([]Message, int, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	db, err := s.open(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer db.Close()
+	where, args := emailListWhere(mailbox, domain, fromDomain, includeConsumed)
+	var total int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM emailcode_messages`+where, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+	query := `SELECT ` + emailListColumns + ` FROM emailcode_messages` + where + ` ORDER BY id DESC LIMIT ? OFFSET ?`
+	pageArgs := append(append([]interface{}{}, args...), limit, offset)
+	rows, err := db.QueryContext(ctx, query, pageArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := make([]Message, 0, limit)
+	for rows.Next() {
+		msg, err := scanMessage(rows)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, msg)
+	}
+	return out, total, rows.Err()
 }
 
 // Get 返回单封邮件（含完整正文）。
