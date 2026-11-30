@@ -4,6 +4,7 @@ import { Button } from '@cloudflare/kumo/components/button';
 import { Input } from '@cloudflare/kumo/components/input';
 import { Select } from '@cloudflare/kumo/components/select';
 import { Table } from '@cloudflare/kumo/components/table';
+import { Pagination } from '@cloudflare/kumo/components/pagination';
 import { SkeletonLine } from '@cloudflare/kumo/components/loader';
 import { SectionCard, EmptyState, AppTable } from '../../components/ui/AppPrimitives.jsx';
 import { useConfirmPress } from '../../hooks/useConfirmPress.js';
@@ -68,6 +69,9 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
   const [rules, setRules] = useState([]);
   const [inboxState, setInboxState] = useState(null);
   const [messages, setMessages] = useState([]);
+  const [msgPage, setMsgPage] = useState(1);
+  const [msgPageSize, setMsgPageSize] = useState(20);
+  const [msgTotal, setMsgTotal] = useState(0);
   const [retentionDays, setRetentionDays] = useState(7);
   const [savedRetentionDays, setSavedRetentionDays] = useState(7);
   const [retentionSaving, setRetentionSaving] = useState(false);
@@ -129,15 +133,20 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
   }, [selectedAccountId, base, cfApi]);
 
   // 默认包含已消费:被 API 消费者(如长轮询)认领过的邮件仍保留在视图中,
-  // 若默认隐藏,用户会误以为邮件没收到。
+  // 若默认隐藏,用户会误以为邮件没收到。分页按 id DESC 取当前页,后端回传 total。
   const loadMessages = useCallback(async () => {
     try {
-      const data = await emailcodeApi('/messages?limit=30&includeConsumed=1');
-      setMessages(data?.messages || []);
+      const offset = (msgPage - 1) * msgPageSize;
+      const data = await emailcodeApi(`/messages?limit=${msgPageSize}&offset=${offset}&includeConsumed=1`);
+      const list = data?.messages || [];
+      setMessages(list);
+      const total = Number(data?.total);
+      setMsgTotal(Number.isFinite(total) && total >= 0 ? total : list.length);
     } catch {
       setMessages([]);
+      setMsgTotal(0);
     }
-  }, []);
+  }, [msgPage, msgPageSize]);
 
   // 保留天数由后端 emailcode_settings 持久化(全域名共用,默认 7 天)。
   const loadRetention = useCallback(async () => {
@@ -166,6 +175,7 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
       setRetentionDays(saved);
       setSavedRetentionDays(saved);
       toast.success(`保留期已设为 ${saved} 天,超期邮件已清理`);
+      setMsgPage(1);
       await loadMessages();
     } catch (e) {
       setRetentionDays(savedRetentionDays);
@@ -187,7 +197,9 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
   useEffect(() => { loadZones(); loadAddresses(); }, [loadZones, loadAddresses]);
   useEffect(() => { load(); }, [load]);
   // 收件箱是全域名汇总,与当前所选域名是否部署 Worker 无关,直接加载。
-  useEffect(() => { loadMessages(); loadRetention(); }, [loadMessages, loadRetention]);
+  // 分页变化只影响 loadMessages,保留设置只需加载一次,故拆成两个 effect。
+  useEffect(() => { loadMessages(); }, [loadMessages]);
+  useEffect(() => { loadRetention(); }, [loadRetention]);
 
   if (!selectedAccountId) {
     return (
@@ -248,6 +260,8 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
       await cfApi(`${base}/inbox${zoneQuery}`, { method: 'DELETE' });
       toast.success('收件箱 Worker 已卸载');
       setMessages([]);
+      setMsgTotal(0);
+      setMsgPage(1);
       await load();
     } catch (e) {
       toast.error(`卸载失败：${e.message}`);
@@ -269,8 +283,13 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
     if (!confirmPress(`email-msg:${msg.id}`, `删除邮件「${msg.subject || msg.mailbox}」`)) return;
     try {
       await emailcodeApi(`/messages/${msg.id}`, { method: 'DELETE' });
-      setMessages(prev => prev.filter(m => m.id !== msg.id));
       toast.success('邮件已删除');
+      if (messages.length === 1 && msgPage > 1) {
+        // 删掉本页最后一封时回退一页,由分页状态变化触发重新加载。
+        setMsgPage(msgPage - 1);
+      } else {
+        await loadMessages();
+      }
     } catch (e) {
       toast.error(`删除失败：${e.message}`);
     }
@@ -283,6 +302,7 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
     try {
       const res = await emailcodeApi('/clear?onlyConsumed=1', { method: 'POST' });
       toast.success(`已清理 ${res?.deleted ?? 0} 封已取用邮件`);
+      setMsgPage(1);
       await loadMessages();
     } catch (e) {
       toast.error(`清理失败：${e.message}`);
@@ -606,7 +626,7 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
                   <col />
                   <col style={{ width: 160 }} />
                 </colgroup>
-                <Table.Header variant="compact">
+                <Table.Header sticky variant="compact">
                   <Table.Row className="h-8">
                     <Table.Head className="!px-2.5 !py-1.5">收件人</Table.Head>
                     <Table.Head className="!px-2.5 !py-1.5">主题 / 发件人</Table.Head>
@@ -667,6 +687,40 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
               <EmptyState card={false} title="收件箱为空" description="各域名收到的邮件都汇总在这里(与左侧选中的域名无关),点击行查看正文。" />
             </div>
           )}
+          {msgTotal > 0 && (
+            <Pagination
+              page={msgPage}
+              setPage={setMsgPage}
+              perPage={msgPageSize}
+              totalCount={msgTotal}
+              labels={{
+                navigation: '收件箱分页',
+                firstPage: '第一页',
+                previousPage: '上一页',
+                nextPage: '下一页',
+                lastPage: '最后一页',
+                pageNumber: '页码',
+                pageSize: '每页数量',
+              }}
+              className="shrink-0 flex-wrap gap-x-3 gap-y-1 border-x-0 border-b-0 border-t border-kumo-line bg-kumo-base px-3 py-2 text-sm shadow-none [&_[data-slot=pagination-controls]]:ml-auto [&_[data-slot=pagination-info]]:min-w-0 max-sm:[&_[data-slot=pagination-info]]:hidden max-sm:[&_[data-slot=pagination-page-size]]:hidden max-sm:[&_[data-slot=pagination-separator]]:hidden max-sm:[&_[data-slot=pagination-controls]]:m-auto"
+            >
+              <Pagination.Info>
+                {({ pageShowingRange, totalCount }) => (
+                  <span className="text-kumo-subtle">
+                    显示 {pageShowingRange},共 {totalCount} 封
+                  </span>
+                )}
+              </Pagination.Info>
+              <Pagination.Separator />
+              <Pagination.PageSize
+                value={msgPageSize}
+                onChange={size => { setMsgPageSize(size); setMsgPage(1); }}
+                options={[10, 20, 50, 100]}
+                label="每页"
+              />
+              <Pagination.Controls />
+            </Pagination>
+          )}
         </SectionCard>
       </section>
 
@@ -682,7 +736,7 @@ function EmailRoutingPanel({ selectedAccountId, cfApi }) {
                 (与「部署 Agent」弹窗同款修复,见 ServerModals.jsx)。 */}
             <div className="flex w-0 min-w-full flex-col gap-3 text-xs text-kumo-default">
               <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs text-kumo-subtle">
-                <span className="truncate font-mono">收件人 {detail?.mailbox || '—'}</span>
+                <span className="truncate">收件人 <span className="font-mono text-[0.9em]">{detail?.mailbox || '—'}</span></span>
               </div>
               <div className="min-w-0 whitespace-pre-wrap break-words rounded border border-kumo-line p-3 font-mono text-xs leading-relaxed text-kumo-strong">
                 {detail?.textBody || '（无正文）'}
