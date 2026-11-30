@@ -1294,6 +1294,11 @@ func handleFakePagesPath(t *testing.T, w http.ResponseWriter, r *http.Request, p
 		parts = strings.Split(trimmed, "/")
 	}
 	if len(parts) == 0 && r.Method == http.MethodGet {
+		// Cloudflare 的 Pages 项目列表接口 per_page 上限为 10,传超过上限的值会返回
+		// 400 "Invalid list options provided.";因此断言不发送 per_page(改用默认页大小翻页)。
+		if query := r.URL.Query().Get("per_page"); query != "" {
+			t.Fatalf("pages projects list must not send per_page, raw query=%q", r.URL.RawQuery)
+		}
 		writeJSON(w, http.StatusOK, map[string]interface{}{"success": true, "result": *projects})
 		return
 	}

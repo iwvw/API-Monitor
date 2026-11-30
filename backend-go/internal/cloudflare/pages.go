@@ -23,7 +23,10 @@ func (s *Service) pages(w http.ResponseWriter, r *http.Request, accountID string
 		response.JSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
 		return
 	}
-	basePath := "/accounts/" + url.PathEscape(cfAccountID) + "/pages/projects?per_page=100"
+	// Pages 项目列表接口的 per_page 上限为 10(默认也是 10),传更大的值(如 100)
+	// 会返回 400 "Invalid list options provided. Review the `page` or `per_page` parameter."。
+	// 因此这里不传 per_page,用默认页大小,并按 result_info.total_pages 用 page 翻页。
+	basePath := "/accounts/" + url.PathEscape(cfAccountID) + "/pages/projects"
 	payload, err := s.cfRequest(r.Context(), http.MethodGet, basePath, auth, nil)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]interface{}{"error": err.Error()})
@@ -32,7 +35,7 @@ func (s *Service) pages(w http.ResponseWriter, r *http.Request, accountID string
 	projectList := arrayValue(payload["result"])
 	totalPages := intValue(objectValue(payload["result_info"])["total_pages"], 1)
 	for page := 2; page <= totalPages; page++ {
-		pagePayload, perr := s.cfRequest(r.Context(), http.MethodGet, basePath+"&page="+strconv.Itoa(page), auth, nil)
+		pagePayload, perr := s.cfRequest(r.Context(), http.MethodGet, basePath+"?page="+strconv.Itoa(page), auth, nil)
 		if perr != nil {
 			break
 		}
