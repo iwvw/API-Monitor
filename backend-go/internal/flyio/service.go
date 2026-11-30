@@ -379,7 +379,7 @@ func (s *Service) updateAppImage(w http.ResponseWriter, r *http.Request, appName
 		response.JSON(w, http.StatusOK, map[string]interface{}{"success": true, "message": "No machines found"})
 		return
 	}
-	result := s.updateMachinesImage(r.Context(), stringValue(account["api_token"], ""), appName, machines, image, stringValue(payload["leaseNonce"], ""))
+	result := s.updateMachinesImage(r.Context(), stringValue(account["api_token"], ""), appName, machines, image, stringValue(payload["leaseNonce"], ""), false)
 	message := ""
 	if result.failed == 0 && result.updated == 0 && result.unchanged > 0 {
 		message = "镜像已是最新，无需更新"
@@ -819,7 +819,9 @@ func (s *Service) updateAllImages(w http.ResponseWriter, r *http.Request, accoun
 			details = append(details, map[string]interface{}{"app": appName, "skipped": true})
 			continue
 		}
-		machineResult := s.updateMachinesImage(r.Context(), stringValue(account["api_token"], ""), appName, machines, image, "")
+		// 批量接口不传 image 时表示「沿用各机器当前镜像引用并强制重新部署」,
+		// 必须绕过「镜像未变化」短路,否则会变成空操作。
+		machineResult := s.updateMachinesImage(r.Context(), stringValue(account["api_token"], ""), appName, machines, image, "", strings.TrimSpace(image) == "")
 		if machineResult.failed > 0 {
 			failed++
 			details = append(details, map[string]interface{}{"app": appName, "error": "machine update failed"})
@@ -1040,7 +1042,7 @@ type machineUpdateResult struct {
 	details   []map[string]interface{}
 }
 
-func (s *Service) updateMachinesImage(ctx context.Context, token, appName string, machines []map[string]interface{}, image, leaseNonce string) machineUpdateResult {
+func (s *Service) updateMachinesImage(ctx context.Context, token, appName string, machines []map[string]interface{}, image, leaseNonce string, force bool) machineUpdateResult {
 	result := machineUpdateResult{errors: []map[string]interface{}{}, details: []map[string]interface{}{}}
 	updateMarker := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, machine := range machines {
@@ -1064,7 +1066,20 @@ func (s *Service) updateMachinesImage(ctx context.Context, token, appName string
 			targetImage = previousImage
 		}
 		targetImage = normalizeFlyImageForUpdate(targetImage)
-		if previousImage != "" && targetImage == previousImage {
+		if targetImage == "" {
+			result.unchanged++
+			result.details = append(result.details, map[string]interface{}{
+				"id":            machineID,
+				"name":          stringValue(machine["name"], ""),
+				"state":         stringValue(machine["state"], ""),
+				"previousImage": previousImage,
+				"targetImage":   "",
+				"currentImage":  previousImage,
+				"changed":       false,
+			})
+			continue
+		}
+		if !force && previousImage != "" && targetImage == previousImage {
 			result.unchanged++
 			result.details = append(result.details, map[string]interface{}{
 				"id":            machineID,

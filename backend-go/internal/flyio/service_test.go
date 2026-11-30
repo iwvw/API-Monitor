@@ -1,6 +1,7 @@
 package flyio
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -322,6 +323,105 @@ func TestNormalizeFlyImageForUpdateStripsDockerHubMirror(t *testing.T) {
 		if got := normalizeFlyImageForUpdate(input); got != want {
 			t.Fatalf("normalizeFlyImageForUpdate(%q) = %q, want %q", input, got, want)
 		}
+	}
+}
+
+func TestUpdateMachinesImageEmptyImageForcesRedeploy(t *testing.T) {
+	cases := []struct {
+		name       string
+		current    string
+		wantTarget string
+	}{
+		{"mirror prefix stripped", "docker-hub-mirror.fly.io/iwvw/api-monitor:dev", "iwvw/api-monitor:dev"},
+		{"plain reference kept", "ghcr.io/acme/app:main", "ghcr.io/acme/app:main"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var postedImage string
+			posted := false
+			fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/machines/apps/app-smoke/machines/machine-1" {
+					t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+				}
+				var payload map[string]interface{}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				posted = true
+				postedImage = stringValue(objectValue(payload["config"])["image"], "")
+				writeJSON(w, http.StatusOK, map[string]interface{}{
+					"id":        "machine-1",
+					"state":     "starting",
+					"version":   "2",
+					"config":    map[string]interface{}{"image": tc.wantTarget},
+					"image_ref": map[string]interface{}{"digest": "sha256:new"},
+				})
+			}))
+			t.Cleanup(fake.Close)
+			t.Setenv("FLY_MACHINES_URL", fake.URL+"/machines")
+			service := New(config.Config{DataDir: t.TempDir(), DBName: "data.db"})
+			machines := []map[string]interface{}{{
+				"id":        "machine-1",
+				"state":     "started",
+				"version":   "1",
+				"config":    map[string]interface{}{"image": tc.current},
+				"image_ref": map[string]interface{}{"digest": "sha256:old"},
+			}}
+			result := service.updateMachinesImage(context.Background(), "token-1", "app-smoke", machines, "", "", true)
+			if !posted || postedImage != tc.wantTarget {
+				t.Fatalf("expected forced redeploy target %q, posted=%v image=%q", tc.wantTarget, posted, postedImage)
+			}
+			if result.updated != 1 || result.unchanged != 0 || result.failed != 0 || len(result.errors) != 0 {
+				t.Fatalf("unexpected result: %+v", result)
+			}
+		})
+	}
+}
+
+func TestUpdateAllImagesWithoutImageForcesRedeploy(t *testing.T) {
+	posted := false
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			writeJSON(w, http.StatusOK, map[string]interface{}{"data": map[string]interface{}{
+				"apps": map[string]interface{}{"nodes": []map[string]interface{}{{"name": "app-smoke"}}},
+			}})
+		case r.Method == http.MethodGet && r.URL.Path == "/machines/apps/app-smoke/machines":
+			writeJSON(w, http.StatusOK, []map[string]interface{}{
+				{"id": "machine-1", "state": "started", "version": "1", "config": map[string]interface{}{"image": "docker-hub-mirror.fly.io/iwvw/api-monitor:dev"}, "image_ref": map[string]interface{}{"digest": "sha256:old"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/machines/apps/app-smoke/machines/machine-1":
+			posted = true
+			var payload map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			if got := stringValue(objectValue(payload["config"])["image"], ""); got != "iwvw/api-monitor:dev" {
+				t.Fatalf("unexpected forced batch image: %q", got)
+			}
+			writeJSON(w, http.StatusOK, map[string]interface{}{"id": "machine-1", "state": "starting", "version": "2", "config": map[string]interface{}{"image": "iwvw/api-monitor:dev"}, "image_ref": map[string]interface{}{"digest": "sha256:new"}})
+		default:
+			t.Fatalf("unexpected request %s %s", r.Method, r.URL.String())
+		}
+	}))
+	t.Cleanup(fake.Close)
+	t.Setenv("FLY_GRAPHQL_URL", fake.URL+"/graphql")
+	t.Setenv("FLY_MACHINES_URL", fake.URL+"/machines")
+	t.Setenv("FLY_LOGS_URL", fake.URL+"/logsapi")
+	service := New(config.Config{DataDir: t.TempDir(), DBName: "data.db"})
+	db, err := service.open(context.Background())
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	account, err := createAccount(context.Background(), db, map[string]interface{}{"name": "prod", "api_token": "token-1"})
+	db.Close()
+	if err != nil {
+		t.Fatalf("create account: %v", err)
+	}
+	res := perform(service, http.MethodPost, "/api/flyio/accounts/"+stringValue(account["id"], "")+"/update-all-images", `{"image":""}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("update all status = %d body=%s", res.Code, res.Body.String())
+	}
+	var batch map[string]interface{}
+	mustDecode(t, res, &batch)
+	if !posted || batch["updated"] != float64(1) || batch["failed"] != float64(0) {
+		t.Fatalf("expected forced batch redeploy, posted=%v batch=%#v", posted, batch)
 	}
 }
 
