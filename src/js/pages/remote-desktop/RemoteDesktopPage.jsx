@@ -111,6 +111,8 @@ export default function RemoteDesktopPage() {
   const pointerFrameRef = useRef(0);
   const absolutePointerFrameRef = useRef(0);
   const pendingAbsolutePointerRef = useRef(null);
+  // 绝对 hover 帧的单调序号：不可靠通道会乱序，Agent 据此丢弃过期帧。
+  const absolutePointerSequenceRef = useRef(0);
   const pendingRelativePointerRef = useRef({ x: 0, y: 0 });
   const pointerSequenceRef = useRef(0);
   const lastPointerAckRef = useRef(0);
@@ -726,7 +728,16 @@ export default function RemoteDesktopPage() {
     }
     const latest = pendingAbsolutePointerRef.current;
     pendingAbsolutePointerRef.current = null;
-    if (latest) sendControl({ type: 'pointer', ...latest });
+    if (!latest) return;
+    // hover 走不可靠通道（ordered:false, maxRetransmits:0），UDP 级乱序会让
+    // 旧帧后到，把光标从新位置拽回去——快速划动时表现为指针抖动/回跳。
+    // 附带单调递增序号，由 Agent 丢弃比已处理帧更旧的包。
+    absolutePointerSequenceRef.current += 1;
+    sendControl({
+      type: 'pointer',
+      ...latest,
+      sequence: absolutePointerSequenceRef.current,
+    });
   };
 
   const scheduleAbsolutePointer = (position) => {
@@ -750,13 +761,12 @@ export default function RemoteDesktopPage() {
     return sendControl({ type: 'pointer-contact', ...position, button, action }, { reliable: true });
   };
 
+  // 触控板模式的按钮消息不带坐标:相对移动(pointer-relative)与按钮都走
+  // 可靠有序通道,WebRTC 保证两者顺序,光标已经在前面的移动帧里到位。
+  // 若附带本地估算的位置,首次连接时 cursorPositionRef 还是默认的 (0.5,0.5),
+  // 一上来轻点就会把光标瞬移到屏幕中心。
   const sendTrackpadButton = (action, button = 0) => (
-    sendControl({
-      ...trackpadButtonMessage(action, button),
-      // 附带当前虚拟光标位置：hover 走不可靠通道、按钮走可靠通道，两者到达
-      // 顺序不保证；只发按钮会让 Agent 在光标还没移到位时就点下去。
-      position: { ...cursorPositionRef.current },
-    }, { reliable: true })
+    sendControl(trackpadButtonMessage(action, button), { reliable: true })
   );
 
   // M4: 任何失败终态（Agent 端显式报错、通道关闭、ICE 失败）都会通过 state

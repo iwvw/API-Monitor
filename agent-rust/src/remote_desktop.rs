@@ -334,11 +334,14 @@ mod windows_impl {
         worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
         enigo: Arc<Mutex<Option<Enigo>>>,
         touch_contact: Arc<Mutex<Option<ActiveTouchContact>>>,
+        /// 绝对 hover 帧乱序守卫（每会话独立）。
+        absolute_pointer: Arc<AbsolutePointerGuard>,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum ActiveTouchContact {
         Native { x: i32, y: i32 },
+        /// 原生注入不可用时的鼠标模拟回退。
         Mouse,
     }
 
@@ -488,6 +491,7 @@ mod windows_impl {
             ));
             let enigo = Arc::new(Mutex::new(Enigo::new(&Settings::default()).ok()));
             let touch_contact = Arc::new(Mutex::new(None));
+            let absolute_pointer = Arc::new(AbsolutePointerGuard::default());
 
             // H.264 视频轨。webrtc 0.21 的 `TrackLocalStaticRTP` 由 `MediaStreamTrack`
             // 构造,编解码能力与 SSRC 都挂在编码参数(coding)上;SSRC 由本端选定,
@@ -533,6 +537,7 @@ mod windows_impl {
                 profile: stream_profile.clone(),
                 enigo: enigo.clone(),
                 touch_contact: touch_contact.clone(),
+                absolute_pointer: absolute_pointer.clone(),
                 video_track: video_track.clone(),
                 video_ssrc,
                 worker: worker.clone(),
@@ -623,6 +628,7 @@ mod windows_impl {
                     worker,
                     enigo,
                     touch_contact,
+                    absolute_pointer,
                 },
             );
 
@@ -781,6 +787,7 @@ mod windows_impl {
         profile: Arc<Mutex<StreamProfile>>,
         enigo: Arc<Mutex<Option<Enigo>>>,
         touch_contact: Arc<Mutex<Option<ActiveTouchContact>>>,
+        absolute_pointer: Arc<AbsolutePointerGuard>,
         video_track: Arc<TrackLocalStaticRTP>,
         video_ssrc: u32,
         worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -845,6 +852,7 @@ mod windows_impl {
             let profile = self.profile.clone();
             let enigo = self.enigo.clone();
             let touch_contact = self.touch_contact.clone();
+            let absolute_pointer = self.absolute_pointer.clone();
             let video_track = self.video_track.clone();
             let video_ssrc = self.video_ssrc;
             let worker = self.worker.clone();
@@ -878,6 +886,7 @@ mod windows_impl {
                                 &geometry,
                                 &profile,
                                 &touch_contact,
+                                &absolute_pointer,
                             ) {
                                 continue;
                             }
@@ -1697,6 +1706,7 @@ mod windows_impl {
         geometry: &Arc<Mutex<DesktopGeometry>>,
         profile: &Arc<Mutex<StreamProfile>>,
         touch_contact: &Arc<Mutex<Option<ActiveTouchContact>>>,
+        absolute_pointer: &AbsolutePointerGuard,
     ) -> bool {
         if value.get("type").and_then(Value::as_str) == Some("video-config") {
             let fps = value
@@ -1735,7 +1745,7 @@ mod windows_impl {
                 .unwrap_or(false);
             return pushed;
         }
-        handle_input(value, enigo, geometry, touch_contact)
+        handle_input(value, enigo, geometry, touch_contact, absolute_pointer)
     }
 
     fn handle_input(
@@ -1743,6 +1753,7 @@ mod windows_impl {
         enigo: &Arc<Mutex<Option<Enigo>>>,
         geometry: &Arc<Mutex<DesktopGeometry>>,
         touch_contact: &Arc<Mutex<Option<ActiveTouchContact>>>,
+        absolute_pointer: &AbsolutePointerGuard,
     ) -> bool {
         let Ok(mut guard) = enigo.lock() else {
             return false;
@@ -1752,6 +1763,10 @@ mod windows_impl {
         };
         match value.get("type").and_then(Value::as_str).unwrap_or("") {
             "pointer" => {
+                if absolute_pointer.is_stale(&value) {
+                    // 乱序的旧 hover 帧：丢弃，但不算失败（否则会触发 input-ack 分支）。
+                    return true;
+                }
                 let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
                 let (px, py) = normalized_pointer_position(&value, geometry);
                 move_pointer_absolute(px, py)
@@ -1771,8 +1786,9 @@ mod windows_impl {
             "pointer-query" => true,
             "mouse" => {
                 let direction = input_direction(value.get("action").and_then(Value::as_str));
-                // 鼠标模式的按钮包自带 position：hover 走不可靠通道、按钮走可靠
-                // 通道，两者到达顺序不保证，先落地该位置再点才不会点偏。
+                // 可选的前向兼容字段:若客户端在按钮包上附带 position,先落地
+                // 该绝对位置再点。当前前端不发送(触控板模式的移动与按钮都走
+                // 可靠有序通道,顺序已由 WebRTC 保证)。
                 if let Some(position) = value.get("position") {
                     let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
                     let (px, py) = normalized_pointer_position(position, geometry);
@@ -1979,6 +1995,37 @@ mod windows_impl {
             .unwrap_or(0.0)
             .clamp(-4096.0, 4096.0);
         (dx.round() as i32, dy.round() as i32)
+    }
+
+    /// 绝对 hover 帧的乱序守卫。
+    ///
+    /// hover 走的是不可靠数据通道（`ordered:false`），UDP 级乱序会让旧帧后到，
+    /// 把光标从新位置拽回去——快速划动时表现为指针抖动/回跳。这里按会话记录
+    /// 已处理的最大序号，丢弃更旧的帧。注意与 `pointer-query` 的序号是两套
+    /// 独立语义（那个用于回传光标位置确认），不能共用计数器。
+    ///
+    /// 由会话级的 `DesktopHandler` 持有（每个会话一个），多会话并发时互不影响。
+    #[derive(Default)]
+    struct AbsolutePointerGuard {
+        last_sequence: AtomicU32,
+    }
+
+    impl AbsolutePointerGuard {
+        /// 返回 true 表示该帧比已处理的更旧，应当丢弃。
+        fn is_stale(&self, value: &Value) -> bool {
+            let Some(sequence) = value.get("sequence").and_then(Value::as_u64) else {
+                // 旧版前端不发序号：保持兼容，一律处理。
+                return false;
+            };
+            let sequence = sequence as u32;
+            let previous = self.last_sequence.load(Ordering::Acquire);
+            // 序号回绕（u32）按有符号差判断，避免回绕瞬间整段丢弃。
+            if previous != 0 && (sequence.wrapping_sub(previous) as i32) <= 0 {
+                return true;
+            }
+            self.last_sequence.store(sequence, Ordering::Release);
+            false
+        }
     }
 
     fn normalized_pointer_position(value: &Value, geometry: DesktopGeometry) -> (i32, i32) {
@@ -2789,6 +2836,42 @@ mod windows_impl {
             assert_eq!((x, y), (-1_440, 540));
             // 该点确实落在虚拟桌面内，无需夹取。
             assert!(x >= desktop.left && x <= desktop.left + desktop.width - 1);
+        }
+
+        // 不可靠通道会乱序：旧 hover 帧后到必须被丢弃，否则光标会被拽回去。
+        #[test]
+        fn stale_absolute_pointer_frames_are_dropped() {
+            let guard = AbsolutePointerGuard::default();
+            // 首个带序号的帧一定接受。
+            assert!(!guard.is_stale(&json!({"type": "pointer", "sequence": 5})));
+            // 更新的序号接受。
+            assert!(!guard.is_stale(&json!({"type": "pointer", "sequence": 7})));
+            // 乱序后到的旧帧丢弃。
+            assert!(guard.is_stale(&json!({"type": "pointer", "sequence": 6})));
+            // 重复序号也丢弃。
+            assert!(guard.is_stale(&json!({"type": "pointer", "sequence": 7})));
+            // 继续前进仍然接受。
+            assert!(!guard.is_stale(&json!({"type": "pointer", "sequence": 8})));
+        }
+
+        // 旧版前端不发 sequence：必须保持兼容，不能整段丢弃 hover。
+        #[test]
+        fn absolute_pointer_without_sequence_is_always_accepted() {
+            let guard = AbsolutePointerGuard::default();
+            assert!(!guard.is_stale(&json!({"type": "pointer", "x": 0.5, "y": 0.5})));
+            assert!(!guard.is_stale(&json!({"type": "pointer", "x": 0.6, "y": 0.6})));
+        }
+
+        // u32 序号回绕时不能因为「差值看起来是负数」就整段丢弃。
+        #[test]
+        fn absolute_pointer_sequence_wraps_without_stalling() {
+            let guard = AbsolutePointerGuard::default();
+            assert!(!guard.is_stale(&json!({"sequence": u32::MAX as u64})));
+            // 回绕到 0：按有符号差是 +1，应当接受。
+            assert!(!guard.is_stale(&json!({"sequence": 0})));
+            assert!(!guard.is_stale(&json!({"sequence": 1})));
+            // 回绕后仍能识别过期帧。
+            assert!(guard.is_stale(&json!({"sequence": 0})));
         }
 
         #[test]
