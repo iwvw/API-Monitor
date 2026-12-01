@@ -1257,6 +1257,17 @@ export default function RemoteDesktopPage() {
     });
   }, []);
 
+  // 浏览器只允许 script-opened 窗口被 close()，直接调用对普通标签页静默无效，
+  // 用户会以为「关不掉」。这里先尝试关闭，若页面仍在则返回上一页。
+  const closeDesktop = () => {
+    window.close();
+    window.setTimeout(() => {
+      if (window.closed) return;
+      if (window.history.length > 1) window.history.back();
+      else window.location.assign('/');
+    }, 60);
+  };
+
   const toggleFullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else desktopAreaRef.current?.requestFullscreen?.();
@@ -1386,7 +1397,7 @@ export default function RemoteDesktopPage() {
           {viewTransform.scale > 1 && <Button size="sm" variant="secondary" onClick={resetViewTransform}>重置缩放</Button>}
           <Button size="sm" shape="square" variant="secondary" icon={<RefreshCw className="h-4 w-4" />} aria-label="重新连接" onClick={manualReconnect} />
           <Button size="sm" shape="square" variant="secondary" icon={<Maximize2 className="h-4 w-4" />} aria-label="全屏" onClick={toggleFullscreen} />
-          <Button size="sm" shape="square" variant="secondary" icon={<X className="h-4 w-4" />} aria-label="关闭" onClick={() => window.close()} />
+          <Button size="sm" shape="square" variant="secondary" icon={<X className="h-4 w-4" />} aria-label="关闭" onClick={closeDesktop} />
         </div>
       </header>
 

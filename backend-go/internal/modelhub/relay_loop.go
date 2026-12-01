@@ -190,8 +190,12 @@ func (s *Service) relayLoop(p relayLoopParams) *relayLoopResult {
 	}
 
 	var resp *http.Response
+	// lastErr 保存本候选最终失败的原因（连接被重置、首字超时前的读取失败等）。
 	var lastErr error
 	var attempt int
+	// sawResponse 记录本候选是否至少拿到过一次 HTTP 响应。为 false 时连接层失败，
+	// 结束处要把 noResponse 标上，供端点级聚合区分「对端掐断连接」与「上游真的返回 N」。
+	sawResponse := false
 	// lastProxy 保存最终成功使用的代理（用于 TTFB 择优记录与日志）。
 	lastProxy := ""
 	// lastKeyIndex 保存最终成功后使用的 API Key 序号（用于日志 key pill）。
@@ -355,6 +359,11 @@ func (s *Service) relayLoop(p relayLoopParams) *relayLoopResult {
 			}
 		} else {
 			resp, lastErr = client.Do(httpReq)
+			// 只要拿到过一次响应（含 4xx/5xx），本轮失败就属于「上游真的回了 N」，
+			// 而不是「对端掐断连接」。
+			if resp != nil {
+				sawResponse = true
+			}
 		}
 		if lastErr != nil {
 			// 连接失败（例如该代理不可用）：key 不冻结，只标记代理失败，若有池则切下一个。
@@ -373,6 +382,7 @@ func (s *Service) relayLoop(p relayLoopParams) *relayLoopResult {
 			// 但端点级还有别的候选可用，连接层失败同样交给 failover 尝试下一个端点，
 			// 而不是直接把 502 返回给客户端。
 			res.retryableUpstream = true
+			lastErr = describeTransportFailure(lastErr)
 			break
 		}
 
