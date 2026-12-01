@@ -1400,10 +1400,10 @@ mod windows_impl {
         let (session, frames) = capture::start(
             CaptureConfig {
                 target: CaptureTarget::Monitor(0),
-                // WGC burned the real system cursor into the video frames while
-                // the frontend also renders a virtual cursor, producing duplicate
-                // (sometimes three) cursors. Keep cursor capture off and let the
-                // frontend's pointer-position echo be the single cursor layer.
+                // 不把系统光标烧进视频帧。前端渲染一层覆盖光标（位置由本地
+                // 输入即时驱动，并由本会话的 pointer-position 回传校正），因此
+                // 采集侧必须关闭，否则会出现「帧内光标 + 覆盖层」双光标。
+                // 注意：采集关闭后，若前端没有绘制覆盖层，远程光标将完全不可见。
                 capture_cursor: false,
             },
             1,

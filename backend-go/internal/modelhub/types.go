@@ -268,6 +268,11 @@ type relayLoopResult struct {
 	// 端点级 failover 聚合错误文案时据此透传上游真实原因（如业务码/安全策略原文），
 	// 否则只剩网关合成的「所有端点均返回 HTTP N」，根因被吞掉。
 	upstreamErrBody string
+	// noResponse 标记本候选「一次 HTTP 响应都没拿到」（连接被重置/提前关闭/连接失败）：
+	// 此时 resp 为 nil，statusCode 里的 502 只是网关合成的兜底值，并非上游真的返回了
+	// 502。端点级聚合错误文案必须据此区分，否则会把「对端掐断连接」误报成
+	// 「所有端点均返回 HTTP 502」（实测：下游 4MB 请求体上限会直接 destroy socket）。
+	noResponse      bool
 	ttfbMs          int64
 	lastProxy       string
 	lastKeyIndex    int

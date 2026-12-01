@@ -21,6 +21,7 @@ import {
   normalizedVideoPoint,
   normalizedDesktopFps,
   pointDistance,
+  remoteCursorPoint,
   remoteDesktopProfileForPreset,
   trackpadButtonMessage,
   trackpadPixelDelta,
@@ -117,6 +118,16 @@ export default function RemoteDesktopPage() {
   const pointerSequenceRef = useRef(0);
   const lastPointerAckRef = useRef(0);
   const cursorPositionRef = useRef({ x: 0.5, y: 0.5 });
+  // 远程光标覆盖层。Agent 不再把系统光标烧进视频帧（capture_cursor: false），
+  // 前端也曾在 3af70f46 移除了虚拟光标——两者叠加导致远程光标完全不可见，
+  // 触屏下完全没有定位反馈。这里用本地已知位置直接驱动一个覆盖层，零延迟。
+  const cursorOverlayRef = useRef(null);
+  const cursorVisibleRef = useRef(false);
+  // placeCursorOverlay 只读 ref：connect() 里的 pointer-position 回调是 useCallback
+  // 捕获的，若直接读 fillMode 状态会拿到旧值，覆盖层在切换「填满/适应」后错位。
+  const fillModeRef = useRef(fillMode);
+  fillModeRef.current = fillMode;
+  const syncCursorOverlayRef = useRef(null);
   const touchGestureRef = useRef(null);
   const lastTapRef = useRef(null);
   const longPressTimerRef = useRef(0);
@@ -430,6 +441,9 @@ export default function RemoteDesktopPage() {
                 x: Math.max(0, Math.min(1, Number(meta.x || 0))),
                 y: Math.max(0, Math.min(1, Number(meta.y || 0))),
               };
+              // 远端光标可能被主机本地操作移动，回传位置也要同步覆盖层。
+              // 首次回传同时负责让覆盖层出现（用户还没动过鼠标时也有定位反馈）。
+              syncCursorOverlayRef.current?.();
             }
           } catch {
             // Ignore unknown control messages.
@@ -664,6 +678,17 @@ export default function RemoteDesktopPage() {
     return () => surface.removeEventListener('wheel', handleWheel);
   }, [sendControl]);
 
+  // 视频尺寸、填充模式、缩放/平移变化后，覆盖层坐标要跟着重算。
+  useEffect(() => {
+    if (!cursorVisibleRef.current) return undefined;
+    placeCursorOverlay();
+    const surface = surfaceRef.current;
+    if (!surface || typeof ResizeObserver === 'undefined') return undefined;
+    const observer = new ResizeObserver(() => placeCursorOverlay());
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, [fillMode, viewTransform, videoReady]);
+
   useEffect(() => {
     const closeOnPageHide = (event) => {
       // 进入 bfcache（persisted）意味着页面可能被原样恢复，此时销毁会话会在
@@ -729,6 +754,42 @@ export default function RemoteDesktopPage() {
     return absolutePointerSequenceRef.current;
   };
 
+  // 把覆盖层光标放到当前归一化位置对应的屏幕点。
+  //
+  // 直接改 DOM style 而不是 setState：hover 是 60Hz 级别的更新，走 React 状态
+  // 会把整页重渲染一遍。
+  const placeCursorOverlay = () => {
+    const element = cursorOverlayRef.current;
+    if (!element) return;
+    const rect = surfaceRef.current?.getBoundingClientRect();
+    const video = videoRef.current;
+    if (!rect) return;
+    const point = remoteCursorPoint(
+      cursorPositionRef.current,
+      { width: rect.width, height: rect.height },
+      { width: video?.videoWidth || rect.width, height: video?.videoHeight || rect.height },
+      fillModeRef.current,
+      viewTransformRef.current,
+    );
+    element.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`;
+  };
+
+  const showCursorOverlay = () => {
+    if (cursorVisibleRef.current) return;
+    cursorVisibleRef.current = true;
+    if (cursorOverlayRef.current) cursorOverlayRef.current.style.display = 'block';
+  };
+
+  // 位置一变就同步覆盖层：鼠标 hover、点击、触摸拖动、触控板相对移动，
+  // 以及 Agent 每 500ms 回传的真实光标位置，都汇聚到 cursorPositionRef。
+  const syncCursorOverlay = () => {
+    showCursorOverlay();
+    placeCursorOverlay();
+  };
+  // connect() 里的 pointer-position 回调是 useCallback 捕获的，必须经由 ref
+  // 调用，否则会拿到首次渲染时的闭包（且永远停在「不可见」状态）。
+  syncCursorOverlayRef.current = syncCursorOverlay;
+
   const flushAbsolutePointer = () => {
     if (absolutePointerFrameRef.current) {
       window.cancelAnimationFrame(absolutePointerFrameRef.current);
@@ -746,6 +807,7 @@ export default function RemoteDesktopPage() {
 
   const scheduleAbsolutePointer = (position) => {
     cursorPositionRef.current = position;
+    syncCursorOverlay();
     pendingAbsolutePointerRef.current = position;
     if (absolutePointerFrameRef.current) return;
     absolutePointerFrameRef.current = window.requestAnimationFrame(() => {
@@ -762,6 +824,7 @@ export default function RemoteDesktopPage() {
       pendingAbsolutePointerRef.current = null;
     }
     cursorPositionRef.current = position;
+    syncCursorOverlay();
     return sendControl({
       type: 'pointer-contact',
       ...position,
@@ -855,6 +918,7 @@ export default function RemoteDesktopPage() {
       pendingAbsolutePointerRef.current = null;
     }
     cursorPositionRef.current = position;
+    syncCursorOverlay();
     const moving = action === 'move';
     return sendControl(
       { type: 'touch-contact', ...position, action },
@@ -922,6 +986,7 @@ export default function RemoteDesktopPage() {
       y: Math.max(0, Math.min(1, current.y + normalizedDelta.y)),
     };
     cursorPositionRef.current = next;
+    syncCursorOverlay();
     pendingRelativePointerRef.current.x += pixelDelta.x;
     pendingRelativePointerRef.current.y += pixelDelta.y;
     if (pointerFrameRef.current) return;
@@ -1338,7 +1403,14 @@ export default function RemoteDesktopPage() {
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
           onTouchCancel={handleTouchCancel}
-          style={{ touchAction: 'none', overscrollBehavior: 'contain' }}
+          style={{
+            touchAction: 'none',
+            overscrollBehavior: 'contain',
+            // 控制开启时隐藏本地指针：远程光标由下面的覆盖层绘制（Agent 不再
+            // 把系统光标烧进视频帧）。否则触屏/触控板移动光标时本地箭头会与
+            // 远程位置不一致，看起来像两个鼠标。
+            cursor: controlEnabled && videoReady ? 'none' : 'default',
+          }}
         >
           <video
             ref={videoRef}
@@ -1354,6 +1426,30 @@ export default function RemoteDesktopPage() {
               willChange: viewTransform.scale > 1 ? 'transform' : 'auto',
             }}
           />
+          {/*
+            远程光标覆盖层。位置由 cursorPositionRef 直接驱动（本地输入即时更新，
+            Agent 每 500ms 回传的真实位置也会同步），因此没有网络往返延迟。
+            初始隐藏，等第一次移动或回传位置后再显示，避免刚连接就停在屏幕中心。
+          */}
+          <div
+            ref={cursorOverlayRef}
+            aria-hidden="true"
+            className="pointer-events-none absolute left-0 top-0 z-20"
+            style={{ display: 'none', willChange: 'transform' }}
+          >
+            {/*
+              自绘箭头而不是复用图标组件：图标有内边距与 256 视图框，箭头尖端不
+              在原点，会与真实的命中点产生固定偏移。这里让尖端正好落在 (0,0)。
+            */}
+            <svg viewBox="0 0 12 18" width="12" height="18" aria-hidden="true">
+              <path
+                d="M0 0 L0 13.6 L3.7 10.2 L6.2 15.9 L8.6 14.8 L6.1 9.3 L10.9 9.3 Z"
+                className="fill-kumo-inverse stroke-kumo-strong"
+                strokeWidth="1.2"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
           {state === 'superseded' && (
             <div className="flex flex-col items-center gap-3 text-center text-kumo-inverse/70">
               <DesktopDisplay className="h-12 w-12" />
