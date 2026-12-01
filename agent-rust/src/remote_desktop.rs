@@ -334,8 +334,6 @@ mod windows_impl {
         worker: Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
         enigo: Arc<Mutex<Option<Enigo>>>,
         touch_contact: Arc<Mutex<Option<ActiveTouchContact>>>,
-        /// 绝对 hover 帧乱序守卫（每会话独立）。
-        absolute_pointer: Arc<AbsolutePointerGuard>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -628,7 +626,6 @@ mod windows_impl {
                     worker,
                     enigo,
                     touch_contact,
-                    absolute_pointer,
                 },
             );
 
