@@ -61,6 +61,11 @@ export default function RemoteDesktopPage() {
   // Agent 是否支持原生触摸注入（由 input-ack 通告）。旧版 Agent 不带该字段，
   // 此时保持 null = 「未知」，不弹任何提示，避免对旧版本误报。
   const [nativeTouchSupported, setNativeTouchSupported] = useState(null);
+  // 控制协议 v1:Agent 在会话建立时下发显示器清单与视频档位上限;
+  // 旧版 Agent 不带 capabilities 时这里保持空,UI 不显示显示器选择。
+  const [monitors, setMonitors] = useState([]);
+  const [monitor, setMonitor] = useState(0);
+  const [videoStatus, setVideoStatus] = useState(null);
   const [stats, setStats] = useState({
     rtt: 0,
     local: '',
@@ -107,6 +112,8 @@ export default function RemoteDesktopPage() {
   const streamProfileRef = useRef(baseProfileRef.current);
   const qualityPresetRef = useRef(desktopPreferences.preset);
   const fpsLimitRef = useRef(desktopPreferences.fps);
+  const monitorRef = useRef(0);
+  monitorRef.current = monitor;
   const healthyIntervalsRef = useRef(0);
   const pointerFrameRef = useRef(0);
   const absolutePointerFrameRef = useRef(0);
@@ -206,7 +213,7 @@ export default function RemoteDesktopPage() {
       setState('connected');
       setError('');
       surfaceRef.current?.focus();
-      channel.send(JSON.stringify({ type: 'video-config', ...streamProfileRef.current }));
+      channel.send(JSON.stringify({ type: 'video-config', ...streamProfileRef.current, monitor: monitorRef.current }));
     };
     channel.onclose = () => {
       if (peer === peerRef.current && generation === connectionGenerationRef.current) setState('closed');
@@ -424,6 +431,18 @@ export default function RemoteDesktopPage() {
               // 这里记录一下供 UI 降级提示（缺字段视为不支持，兼容旧 Agent）。
               if (typeof meta.native_touch === 'boolean') setNativeTouchSupported(meta.native_touch);
             }
+            if (meta.type === 'capabilities') {
+              // 显示器清单(含分辨率);旧 Agent 不发该消息,保持空列表。
+              if (Array.isArray(meta.monitors)) setMonitors(meta.monitors);
+            }
+            if (meta.type === 'video-status') {
+              setVideoStatus({
+                fps: Number(meta.fps || 0),
+                bitrate: Number(meta.bitrate || 0),
+                maxLongEdge: Number(meta.maxLongEdge || 0),
+                monitor: Number(meta.monitor || 0),
+              });
+            }
             if (meta.type === 'clipboard') {
               const text = String(meta.text || '');
               lastReceivedClipboardRef.current = text;
@@ -619,7 +638,7 @@ export default function RemoteDesktopPage() {
         streamProfileRef.current = nextProfile;
         const controlChannel = channelRef.current;
         if (controlChannel?.readyState === 'open') {
-          controlChannel.send(JSON.stringify({ type: 'video-config', ...nextProfile }));
+          controlChannel.send(JSON.stringify({ type: 'video-config', ...nextProfile, monitor: monitorRef.current }));
         }
       }
       setStats({
@@ -1292,7 +1311,7 @@ export default function RemoteDesktopPage() {
     healthyIntervalsRef.current = 0;
     const controlChannel = channelRef.current;
     if (controlChannel?.readyState === 'open') {
-      controlChannel.send(JSON.stringify({ type: 'video-config', ...profile }));
+      controlChannel.send(JSON.stringify({ type: 'video-config', ...profile, monitor: monitorRef.current }));
     }
   }, []);
 
@@ -1313,7 +1332,22 @@ export default function RemoteDesktopPage() {
     healthyIntervalsRef.current = 0;
     const controlChannel = channelRef.current;
     if (controlChannel?.readyState === 'open') {
-      controlChannel.send(JSON.stringify({ type: 'video-config', ...profile }));
+      controlChannel.send(JSON.stringify({ type: 'video-config', ...profile, monitor: monitorRef.current }));
+    }
+  }, []);
+
+  // 切换采集显示器。Agent 会重启采集并重建编码器;旧 Agent 不识别 monitor,
+  // 点击后无效果但不会报错(控制中心也不显示该分组)。
+  const applyMonitor = useCallback((index) => {
+    monitorRef.current = index;
+    setMonitor(index);
+    const controlChannel = channelRef.current;
+    if (controlChannel?.readyState === 'open') {
+      controlChannel.send(JSON.stringify({
+        type: 'video-config',
+        ...streamProfileRef.current,
+        monitor: index,
+      }));
     }
   }, []);
 
@@ -1329,7 +1363,29 @@ export default function RemoteDesktopPage() {
         <Button size="sm" variant="secondary" className="w-full justify-start" icon={<RefreshCw className="h-4 w-4" />} onClick={manualReconnect}>
           重新连接
         </Button>
+        {videoStatus && (
+          <div className="px-1 text-[11px] text-kumo-subtle">
+            生效:{videoStatus.maxLongEdge}px · {videoStatus.fps} FPS ·{' '}
+            {videoStatus.bitrate ? `${(videoStatus.bitrate / 1_000_000).toFixed(1)} Mbps` : '码率协商中'} · 屏 {videoStatus.monitor + 1}
+          </div>
+        )}
       </div>
+      {monitors.length > 1 && (
+        <div className="grid gap-1">
+          <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">显示器</div>
+          {monitors.map(item => (
+            <Button
+              key={item.index}
+              size="sm"
+              variant={monitor === item.index ? 'primary' : 'secondary'}
+              className="w-full justify-start"
+              onClick={() => applyMonitor(item.index)}
+            >
+              显示器 {Number(item.index) + 1} · {item.width}×{item.height}
+            </Button>
+          ))}
+        </div>
+      )}
       <div className="grid gap-1">
         <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">画质</div>
         <div className="grid grid-cols-3 gap-1">
