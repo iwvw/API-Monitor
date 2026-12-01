@@ -112,6 +112,15 @@ mod windows_impl {
     /// 码率下限。REMB 反馈可能远低于前端预设，需要允许降到更低值才能真正
     /// 遵从接收端估计（否则"限速"形同虚设）。
     const REMOTE_BITRATE_FLOOR: u32 = 1_000_000;
+    /// 可用画质下限。前端自适应在劣化时最低把非粗指针档位压到 6 Mbps,因此
+    /// REMB 不应把编码目标压到该值以下:否则接收端报一个偏低的初始估计后,
+    /// 发送端永远按该值编码,接收端也就永远测不到更高带宽——形成「码率锁死」
+    /// (实测异地直连仅 ~1.5 Mbps,画面很糊)。
+    const MIN_STREAM_BITRATE: u32 = 6_000_000;
+    /// REMB 之上的探测余量。始终按接收端估计 1:1 编码时,估计器没有余量观察
+    /// 到更高容量,一次偏低估计会永久锁死;留 1.5 倍余量让它能逐步回升。
+    const REMB_PROBE_NUM: u32 = 3;
+    const REMB_PROBE_DEN: u32 = 2;
     const RTP_CLOCK_RATE: u128 = 90_000;
     const RTP_PACKET_MTU: usize = 1_200;
     const RTP_HEADER_SIZE: usize = 12;
@@ -1633,8 +1642,19 @@ mod windows_impl {
     /// A `remb` of 0 means "no estimate yet" and leaves the profile untouched.
     /// Mirrors JetKVM's sender-side behaviour (`video_remb.go`).
     fn clamp_bitrate_to_remb(mut profile: StreamProfile, remb: u32) -> StreamProfile {
-        if remb > 0 && profile.bitrate > remb {
-            profile.bitrate = remb;
+        if remb == 0 {
+            return profile;
+        }
+        // 先按 estimate × 1.5 设上限(给接收端估计器留出可观测余量),再把
+        // 结果托到「本档位可接受的最低画质」——但绝不超过调用方给的档位,
+        // 避免把刻意设低的档位(如粗指针 6 Mbps / 手动低码率)反向抬高。
+        let ceiling = remb.saturating_mul(REMB_PROBE_NUM) / REMB_PROBE_DEN;
+        let floor = profile.bitrate.min(MIN_STREAM_BITRATE);
+        if profile.bitrate > ceiling {
+            profile.bitrate = ceiling;
+        }
+        if profile.bitrate < floor {
+            profile.bitrate = floor;
         }
         profile
     }
@@ -2693,11 +2713,49 @@ mod windows_impl {
             assert_eq!(clamp_bitrate_to_remb(profile, 0).bitrate, 20_000_000);
             // Estimate above the target: still no change.
             assert_eq!(clamp_bitrate_to_remb(profile, 30_000_000).bitrate, 20_000_000);
-            // Estimate below the target: clamp down, keeping the other fields.
-            let clamped = clamp_bitrate_to_remb(profile, 4_000_000);
-            assert_eq!(clamped.bitrate, 4_000_000);
+            // Estimate below the target: clamp down with the 1.5x probe headroom,
+            // keeping the other fields.
+            let clamped = clamp_bitrate_to_remb(profile, 8_000_000);
+            assert_eq!(clamped.bitrate, 12_000_000);
             assert_eq!(clamped.fps, profile.fps);
             assert_eq!(clamped.max_long_edge, profile.max_long_edge);
+        }
+
+        #[test]
+        fn remb_never_collapses_below_the_minimum_stream_bitrate() {
+            let profile = StreamProfile {
+                fps: 60,
+                bitrate: 32_000_000,
+                max_long_edge: 3840,
+            };
+            // A conservative 1.5 Mbps estimate must not pin the encoder there;
+            // 1.5x headroom lands at 2.25 Mbps which is then floored to 6 Mbps.
+            assert_eq!(clamp_bitrate_to_remb(profile, 1_500_000).bitrate, MIN_STREAM_BITRATE);
+            // Just under the floor still lands on the floor.
+            assert_eq!(clamp_bitrate_to_remb(profile, 3_000_000).bitrate, MIN_STREAM_BITRATE);
+            // Above the floor the probe headroom applies (8M * 1.5 = 12M).
+            assert_eq!(clamp_bitrate_to_remb(profile, 8_000_000).bitrate, 12_000_000);
+            // The preset remains the ceiling: a large estimate never raises it.
+            assert_eq!(clamp_bitrate_to_remb(profile, 60_000_000).bitrate, 32_000_000);
+        }
+
+        #[test]
+        fn remb_never_raises_a_deliberately_low_profile() {
+            let low = StreamProfile {
+                fps: 30,
+                bitrate: 6_000_000,
+                max_long_edge: 1920,
+            };
+            // 6 Mbps profile stays 6 Mbps regardless of a low or high estimate.
+            assert_eq!(clamp_bitrate_to_remb(low, 1_500_000).bitrate, 6_000_000);
+            assert_eq!(clamp_bitrate_to_remb(low, 30_000_000).bitrate, 6_000_000);
+            // A profile below the floor is never lifted above its own value.
+            let manual = StreamProfile {
+                fps: 30,
+                bitrate: 3_000_000,
+                max_long_edge: 1280,
+            };
+            assert_eq!(clamp_bitrate_to_remb(manual, 1_500_000).bitrate, 3_000_000);
         }
 
         #[test]
