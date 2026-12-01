@@ -406,6 +406,15 @@ impl OutboundQueues {
 
 #[tokio::main]
 async fn main() {
+    // DPI 感知必须在进程早期、任何窗口/度量 API 之前确定，否则进程以
+    // DPI-unaware 身份运行，GetSystemMetrics / EnumDisplayMonitors /
+    // GetCursorPos 全部返回被系统按 96 DPI 虚拟化后的「逻辑像素」，
+    // 而 WGC 采集与 SendInput 使用的是物理像素——两者不匹配正是远程桌面
+    // 鼠标坐标缩放错位（越往右下偏得越多）的根因。远程桌面只在 Windows
+    // 上提供，这里按 Per-Monitor V2 设置，失败时回退到 System Aware。
+    #[cfg(target_os = "windows")]
+    ensure_dpi_awareness();
+
     // 兼容旧 relay unit 的单横线写法：原 Go relay 用 flag 包，接受
     // `-listen` / `-config`；已部署的 systemd unit 与运维脚本里大量存在
     // 这种形式。clap 只认 `--listen`，会把 `-listen` 当成短选项拼写并报
@@ -3903,6 +3912,29 @@ fn handle_action(action: &str, cli: &CliArgs) -> Result<(), String> {
 extern "system" {
     fn GetConsoleWindow() -> *mut std::ffi::c_void;
     fn ShowWindow(hWnd: *mut std::ffi::c_void, nCmdShow: i32) -> i32;
+}
+
+/// 把进程设为 Per-Monitor V2 DPI 感知。
+///
+/// 必须早于任何依赖 DPI 的调用（窗口创建、GetSystemMetrics、EnumDisplayMonitors）。
+/// 一旦进程的 DPI 感知被确定（清单或首次 API 调用），后续调用会以
+/// ERROR_ACCESS_DENIED 失败，因此这里逐级回退：PMv2 → System Aware → 放弃。
+/// 全部失败时保持系统默认（DPI-unaware），远程桌面坐标会退化为虚拟化坐标，
+/// 但不会 panic。
+#[cfg(target_os = "windows")]
+fn ensure_dpi_awareness() {
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, PROCESS_SYSTEM_DPI_AWARE,
+    };
+    unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+            return;
+        }
+        // 老系统（< Windows 10 1703）没有 PMv2 上下文，退到系统级感知即可
+        // 保证与主显示器物理像素一致。
+        let _ = SetProcessDpiAwareness(PROCESS_SYSTEM_DPI_AWARE);
+    }
 }
 
 #[cfg(target_os = "windows")]

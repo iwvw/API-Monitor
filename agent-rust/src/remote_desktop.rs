@@ -6,7 +6,7 @@ mod windows_impl {
     use std::time::Duration;
 
     use bytes::Bytes;
-    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+    use enigo::{Axis, Button, Direction, Enigo, Key, Keyboard, Mouse, Settings};
     use rand::random;
     use serde::Deserialize;
     use serde_json::{json, Value};
@@ -55,13 +55,24 @@ mod windows_impl {
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::System::ProcessStatus::K32EmptyWorkingSet;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    use windows_sys::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+        MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    };
     use windows_sys::Win32::UI::Input::Pointer::{
         InitializeTouchInjection, InjectTouchInput, POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN,
         POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_UP, POINTER_FLAG_UPDATE,
         POINTER_TOUCH_INFO, TOUCH_FEEDBACK_DEFAULT,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        PT_TOUCH, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION, TOUCH_MASK_PRESSURE,
+        GetCursorPos, GetSystemMetrics, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+        SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION,
+        TOUCH_MASK_PRESSURE, WHEEL_DELTA,
     };
 
     use crate::nat::should_count_interface;
@@ -877,8 +888,17 @@ mod windows_impl {
                                     let _ = channel.send_text(&position).await;
                                 }
                             } else if !ack_sent.swap(true, Ordering::Relaxed) {
+                                // 顺带通告注入能力：前端据此决定「直接触摸」是否
+                                // 真的可用（触摸注入初始化失败的机器应回落到鼠标
+                                // 模拟，而不是发一串没人处理的 touch-contact）。
                                 let _ = channel
-                                    .send_text(&json!({"type": "input-ack"}).to_string())
+                                    .send_text(
+                                        &json!({
+                                            "type": "input-ack",
+                                            "native_touch": native_touch_available(),
+                                        })
+                                        .to_string(),
+                                    )
                                     .await;
                             }
                         }
@@ -1734,7 +1754,7 @@ mod windows_impl {
             "pointer" => {
                 let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
                 let (px, py) = normalized_pointer_position(&value, geometry);
-                enigo.move_mouse(px, py, Coordinate::Abs).is_ok()
+                move_pointer_absolute(px, py)
             }
             "pointer-contact" => {
                 let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
@@ -1746,33 +1766,38 @@ mod windows_impl {
             }
             "pointer-relative" => {
                 let (dx, dy) = pointer_delta(&value);
-                (dx != 0 || dy != 0) && enigo.move_mouse(dx, dy, Coordinate::Rel).is_ok()
+                (dx != 0 || dy != 0) && move_pointer_relative(dx, dy)
             }
             "pointer-query" => true,
             "mouse" => {
                 let direction = input_direction(value.get("action").and_then(Value::as_str));
+                // 鼠标模式的按钮包自带 position：hover 走不可靠通道、按钮走可靠
+                // 通道，两者到达顺序不保证，先落地该位置再点才不会点偏。
+                if let Some(position) = value.get("position") {
+                    let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
+                    let (px, py) = normalized_pointer_position(position, geometry);
+                    move_pointer_absolute(px, py);
+                }
                 enigo.button(input_button(&value), direction).is_ok()
             }
             "wheel" => {
                 let x = value.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
                 let y = value.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0);
+                // 前端把浏览器滚轮增量（像素）换算成 WHEEL_DELTA 的倍数后下发，
+                // 这里只做单位换算与限幅，避免一次滚动跨度过大。
                 let vertical_ok = if y.abs() >= 1.0 {
-                    enigo
-                        .scroll(
-                            (y / 100.0).round().clamp(-12.0, 12.0) as i32,
-                            Axis::Vertical,
-                        )
-                        .is_ok()
+                    send_wheel(
+                        (y / 100.0).round().clamp(-12.0, 12.0) as i32,
+                        Axis::Vertical,
+                    )
                 } else {
                     true
                 };
                 let horizontal_ok = if x.abs() >= 1.0 {
-                    enigo
-                        .scroll(
-                            (x / 100.0).round().clamp(-12.0, 12.0) as i32,
-                            Axis::Horizontal,
-                        )
-                        .is_ok()
+                    send_wheel(
+                        (x / 100.0).round().clamp(-12.0, 12.0) as i32,
+                        Axis::Horizontal,
+                    )
                 } else {
                     true
                 };
@@ -1802,6 +1827,144 @@ mod windows_impl {
                 .unwrap_or(false),
             _ => false,
         }
+    }
+
+    /// 把注入线程临时切到 Per-Monitor V2 物理像素坐标空间。
+    ///
+    /// 进程虽已在 `main` 里设过 PMv2，但 `SendInput` 的坐标解释取决于**调用
+    /// 线程**的 DPI 上下文：线程被继承成 System Aware 时，Windows 会按主屏缩放
+    /// 虚拟化坐标，多显示器或非 100% 缩放下指针就会偏移。这里每次注入都显式切到
+    /// PMv2 并在结束时还原，与 crossdesk 的 `ScopedWindowsPhysicalCoordinates`
+    /// 做法一致。
+    struct ScopedPhysicalCoordinates {
+        previous: windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
+    }
+
+    impl ScopedPhysicalCoordinates {
+        fn enter() -> Self {
+            let previous = unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+            };
+            Self { previous }
+        }
+    }
+
+    impl Drop for ScopedPhysicalCoordinates {
+        fn drop(&mut self) {
+            if !self.previous.is_null() {
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.previous);
+                }
+            }
+        }
+    }
+
+    /// 虚拟桌面（所有显示器并集）的像素范围。绝对定位必须以它为基准并带上
+    /// `MOUSEEVENTF_VIRTUALDESK`，否则 Windows 只按主显示器映射，副屏上的
+    /// 点击会整体偏移。
+    ///
+    /// 注入串行化锁：绝对定位与相对定位都要「读光标 → 改坐标」，两条路径
+    /// 并发会互相覆盖，表现为光标抖动或回跳。
+    static POINTER_INJECTION_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct VirtualDesktop {
+        left: i32,
+        top: i32,
+        width: i32,
+        height: i32,
+    }
+
+    impl VirtualDesktop {
+        fn query() -> Self {
+            let metric = |index| unsafe { GetSystemMetrics(index) };
+            let width = metric(SM_CXVIRTUALSCREEN).max(1);
+            let height = metric(SM_CYVIRTUALSCREEN).max(1);
+            Self {
+                left: metric(SM_XVIRTUALSCREEN),
+                top: metric(SM_YVIRTUALSCREEN),
+                width,
+                height,
+            }
+        }
+
+        /// 桌面坐标 → `MOUSEEVENTF_ABSOLUTE` 需要的 0..=65535 归一化值。
+        /// 用「像素中心」换算（`+ range/2`）避免整除截断导致的 1px 漂移。
+        fn normalize(&self, x: i32, y: i32) -> (i32, i32) {
+            let range_x = (self.width - 1).max(1) as i64;
+            let range_y = (self.height - 1).max(1) as i64;
+            let nx = (i64::from(x - self.left) * 65_535 + range_x / 2) / range_x;
+            let ny = (i64::from(y - self.top) * 65_535 + range_y / 2) / range_y;
+            (nx.clamp(0, 65_535) as i32, ny.clamp(0, 65_535) as i32)
+        }
+    }
+
+    fn send_mouse_input(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, mouse_data: u32) -> bool {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) == 1 }
+    }
+
+    /// 滚轮注入。`steps` 为正表示内容向上/向左滚（与浏览器 delta 反向），单位是
+    /// WHEEL_DELTA。SendInput 的 WHEEL 语义与 mouse_event 一致，但不受
+    /// enigo 的平台差异影响，且能与移动共用同一注入通道。
+    fn send_wheel(steps: i32, axis: Axis) -> bool {
+        let (flag, data) = match axis {
+            Axis::Vertical => (MOUSEEVENTF_WHEEL, -steps),
+            Axis::Horizontal => (MOUSEEVENTF_HWHEEL, steps),
+        };
+        let _physical = ScopedPhysicalCoordinates::enter();
+        send_mouse_input(flag, 0, 0, (data * WHEEL_DELTA as i32) as u32)
+    }
+
+    /// 绝对定位到桌面像素坐标（可能是负值，例如主屏右侧的显示器）。
+    fn move_pointer_absolute(x: i32, y: i32) -> bool {
+        let Ok(_guard) = POINTER_INJECTION_LOCK.lock() else {
+            return false;
+        };
+        move_pointer_absolute_locked(x, y)
+    }
+
+    fn move_pointer_absolute_locked(x: i32, y: i32) -> bool {
+        let _physical = ScopedPhysicalCoordinates::enter();
+        let desktop = VirtualDesktop::query();
+        let (nx, ny) = desktop.normalize(x, y);
+        send_mouse_input(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            nx,
+            ny,
+            0,
+        )
+    }
+
+    /// 相对移动。必须绕开鼠标加速：`MOUSEEVENTF_MOVE` 的原始增量会被系统按
+    /// 「指针速度/加速级别」放大（最多 4 倍），这正是触控板模式手感发飘、越推
+    /// 越快的来源。这里先读真实光标位置，加上增量后按绝对坐标注入，等价于
+    /// enigo 在关闭加速时的做法，但用 VIRTUALDESK 保证多屏正确。
+    ///
+    /// 与 `move_pointer_absolute` 用同一把注入锁：两条路径都读改写光标位置，
+    /// 并发执行会互相覆盖增量（表现为光标抖动/回跳）。
+    fn move_pointer_relative(dx: i32, dy: i32) -> bool {
+        let Ok(_guard) = POINTER_INJECTION_LOCK.lock() else {
+            return false;
+        };
+        let _physical = ScopedPhysicalCoordinates::enter();
+        let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return false;
+        }
+        move_pointer_absolute_locked(point.x.saturating_add(dx), point.y.saturating_add(dy))
     }
 
     fn pointer_delta(value: &Value) -> (i32, i32) {
@@ -1851,9 +2014,9 @@ mod windows_impl {
         }
     }
 
-    fn handle_pointer_contact(enigo: &mut Enigo, value: &Value, geometry: DesktopGeometry) -> bool {
+    fn handle_pointer_contact(_enigo: &mut Enigo, value: &Value, geometry: DesktopGeometry) -> bool {
         let (px, py) = normalized_pointer_position(value, geometry);
-        if enigo.move_mouse(px, py, Coordinate::Abs).is_err() {
+        if !move_pointer_absolute(px, py) {
             return false;
         }
         match value
@@ -1861,13 +2024,31 @@ mod windows_impl {
             .and_then(Value::as_str)
             .unwrap_or("move")
         {
-            "down" | "press" => enigo.button(input_button(value), Direction::Press).is_ok(),
-            "up" | "release" | "cancel" => enigo
-                .button(input_button(value), Direction::Release)
-                .is_ok(),
-            "click" => enigo.button(input_button(value), Direction::Click).is_ok(),
+            "down" | "press" => press_pointer_button(input_button(&value), true),
+            "up" | "release" | "cancel" => press_pointer_button(input_button(&value), false),
+            "click" => {
+                press_pointer_button(input_button(&value), true)
+                    && press_pointer_button(input_button(&value), false)
+            }
             _ => true,
         }
+    }
+
+    /// 按钮按下/抬起。同样走 SendInput，保证与移动使用同一坐标空间与同一注入
+    /// 通道；`enigo` 的 button() 走的是 SendInput 但不受 VIRTUALDESK 影响，
+    /// 在光标已由本模块定位时按下位置是正确的，因此保留其作为兜底。
+    fn press_pointer_button(button: Button, pressed: bool) -> bool {
+        let flag = match (button, pressed) {
+            (Button::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (Button::Left, false) => MOUSEEVENTF_LEFTUP,
+            (Button::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (Button::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (Button::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (Button::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            _ => return false,
+        };
+        let _physical = ScopedPhysicalCoordinates::enter();
+        send_mouse_input(flag, 0, 0, 0)
     }
 
     fn touch_pointer_flags(action: &str) -> u32 {
@@ -1879,13 +2060,29 @@ mod windows_impl {
         }
     }
 
-    fn inject_touch_at(action: &str, x: i32, y: i32) -> bool {
+    /// 触摸注入能力探测。`InitializeTouchInjection` 每进程只需成功一次，这里
+    /// 复用同一个 OnceLock，避免探测本身产生副作用（重复初始化会失败）。
+    fn native_touch_available() -> bool {
         static TOUCH_INJECTION_READY: OnceLock<bool> = OnceLock::new();
-        let ready = *TOUCH_INJECTION_READY
-            .get_or_init(|| unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_DEFAULT) != 0 });
-        if !ready {
+        *TOUCH_INJECTION_READY
+            .get_or_init(|| unsafe { InitializeTouchInjection(1, TOUCH_FEEDBACK_DEFAULT) != 0 })
+    }
+
+    fn inject_touch_at(action: &str, x: i32, y: i32) -> bool {
+        if !native_touch_available() {
             return false;
         }
+        // 触摸注入使用「屏幕坐标」，必须落在桌面范围内。多显示器下副屏原点是
+        // 负值或很大的正值，统一夹到虚拟桌面矩形里，避免 ERROR_INVALID_PARAMETER
+        // 让整段注入被取消。
+        let desktop = VirtualDesktop::query();
+        let min_x = desktop.left;
+        let min_y = desktop.top;
+        let max_x = desktop.left + desktop.width - 1;
+        let max_y = desktop.top + desktop.height - 1;
+        let x = x.clamp(min_x, max_x);
+        let y = y.clamp(min_y, max_y);
+
         let mut contact = POINTER_TOUCH_INFO::default();
         contact.pointerInfo.pointerType = PT_TOUCH;
         contact.pointerInfo.pointerId = 1;
@@ -1893,10 +2090,10 @@ mod windows_impl {
         contact.pointerInfo.ptPixelLocation = POINT { x, y };
         contact.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE;
         contact.rcContact = RECT {
-            left: x.saturating_sub(2),
-            top: y.saturating_sub(2),
-            right: x.saturating_add(2),
-            bottom: y.saturating_add(2),
+            left: x.saturating_sub(2).max(min_x),
+            top: y.saturating_sub(2).max(min_y),
+            right: x.saturating_add(2).min(max_x),
+            bottom: y.saturating_add(2).min(max_y),
         };
         contact.orientation = 90;
         contact.pressure = 32_000;
@@ -1941,7 +2138,11 @@ mod windows_impl {
                         x: last_x,
                         y: last_y,
                     } => {
-                        let released = inject_touch_at(action, x, y);
+                        // 文档明确要求 POINTER_FLAG_UP 的 ptPixelLocation 必须与
+                        // 上一帧 UPDATE 完全一致，否则返回 ERROR_INVALID_PARAMETER
+                        // 并取消全部活动注入。因此这里必须用**上一帧**坐标，而不是
+                        // 抬指时的新坐标。
+                        let released = inject_touch_at(action, last_x, last_y);
                         if !released {
                             let _ = inject_touch_at("cancel", last_x, last_y);
                         }
@@ -2527,6 +2728,67 @@ mod windows_impl {
                 normalized_pointer_position(&json!({"x": 0.5, "y": 0.5}), geometry),
                 (-960, 640)
             );
+        }
+
+        // 绝对定位必须按「整个虚拟桌面」而不是主显示器归一化，否则副屏
+        // （原点为负或远离主屏）上的每次点击都会整体偏移。
+        #[test]
+        fn absolute_pointer_normalizes_against_the_virtual_desktop() {
+            let desktop = VirtualDesktop {
+                left: -1_920,
+                top: -1_080,
+                width: 5_760,
+                height: 2_160,
+            };
+            // 虚拟桌面左上角映射到 0，右下角映射到 65535。
+            assert_eq!(desktop.normalize(-1_920, -1_080), (0, 0));
+            assert_eq!(desktop.normalize(3_839, 1_079), (65_535, 65_535));
+            // 主显示器原点 (0,0) 在虚拟桌面上位于横向 1/3、纵向 1/2 处，
+            // 而不是几何中心——这正是「按主屏归一化」会错位的原因。
+            let (x, y) = desktop.normalize(0, 0);
+            assert!((x - 21_845).abs() <= 100, "unexpected x: {x}");
+            assert!((y - 32_768).abs() <= 100, "unexpected y: {y}");
+        }
+
+        // 单显示器、原点为 0 时，归一化结果必须与系统 65535 标尺一致，
+        // 不能因像素中心取整而产生系统性偏移。
+        #[test]
+        fn absolute_pointer_matches_the_primary_monitor_ruler() {
+            let desktop = VirtualDesktop {
+                left: 0,
+                top: 0,
+                width: 1_920,
+                height: 1_080,
+            };
+            assert_eq!(desktop.normalize(0, 0), (0, 0));
+            assert_eq!(desktop.normalize(1_919, 1_079), (65_535, 65_535));
+            let (x, y) = desktop.normalize(959, 539);
+            assert!((x - 32_768).abs() <= 100, "unexpected x: {x}");
+            assert!((y - 32_768).abs() <= 100, "unexpected y: {y}");
+        }
+
+        // 桌面坐标 → 触摸注入坐标必须原样保留（负原点副屏也要能命中），
+        // 只有越界值才会被夹到虚拟桌面范围内。
+        #[test]
+        fn touch_injection_keeps_negative_monitor_coordinates() {
+            let desktop = VirtualDesktop {
+                left: -1_920,
+                top: 0,
+                width: 3_840,
+                height: 1_080,
+            };
+            let (x, y) = normalized_pointer_position(
+                &json!({"x": 0.25, "y": 0.5}),
+                DesktopGeometry {
+                    x: -1_920,
+                    y: 0,
+                    width: 1_920,
+                    height: 1_080,
+                },
+            );
+            assert_eq!((x, y), (-1_440, 540));
+            // 该点确实落在虚拟桌面内，无需夹取。
+            assert!(x >= desktop.left && x <= desktop.left + desktop.width - 1);
         }
 
         #[test]

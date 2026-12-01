@@ -17,7 +17,7 @@ function safeStorage() {
 }
 
 export function readDesktopPreferences() {
-  const fallback = { preset: DEFAULT_DESKTOP_PRESET, fps: DEFAULT_DESKTOP_FPS };
+  const fallback = { preset: DEFAULT_DESKTOP_PRESET, fps: DEFAULT_DESKTOP_FPS, touchMode: 'trackpad' };
   const storage = safeStorage();
   if (!storage) return fallback;
   try {
@@ -29,19 +29,23 @@ export function readDesktopPreferences() {
       // （例如旧版本已删除的预设）必须回落到有效值，而不是把 undefined 透传下去。
       preset: desktopPresetById(parsed?.preset).id,
       fps: normalizedDesktopFps(parsed?.fps),
+      // 触摸输入模式（触控板 / 直接触摸）属于用户偏好：手机上反复切换是很烦的
+      // 操作，重连后应保持上一次选择。
+      touchMode: parsed?.touchMode === 'direct' ? 'direct' : 'trackpad',
     };
   } catch {
     return fallback;
   }
 }
 
-export function writeDesktopPreferences({ preset, fps }) {
+export function writeDesktopPreferences({ preset, fps, touchMode }) {
   const storage = safeStorage();
   if (!storage) return;
   try {
     storage.setItem(STORAGE_KEY, JSON.stringify({
       preset: desktopPresetById(preset).id,
       fps: normalizedDesktopFps(fps),
+      touchMode: touchMode === 'direct' ? 'direct' : 'trackpad',
     }));
   } catch {
     // 配额满或被禁用：偏好丢失可接受，不影响会话。

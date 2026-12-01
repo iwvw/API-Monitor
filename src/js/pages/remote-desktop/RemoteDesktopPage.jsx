@@ -46,15 +46,21 @@ export default function RemoteDesktopPage() {
   const [fullscreenToolbarOpen, setFullscreenToolbarOpen] = useState(false);
   const [viewTransform, setViewTransform] = useState({ scale: 1, x: 0, y: 0 });
   const [controlEnabled, setControlEnabled] = useState(true);
-  const [touchInputMode, setTouchInputMode] = useState('trackpad');
-  // 画质档与帧率从本地偏好恢复：刷新/重连后保持用户选择，而不是重置回默认。
+  // 画质档、帧率与触摸模式从本地偏好恢复：刷新/重连后保持用户选择，而不是
+  // 重置回默认。必须在任何用到 desktopPreferences 的 useState 之前求值。
   const desktopPreferences = useMemo(readDesktopPreferences, []);
+  const [touchInputMode, setTouchInputMode] = useState(desktopPreferences.touchMode);
+  const touchModeRef = useRef(desktopPreferences.touchMode);
+  touchModeRef.current = touchInputMode;
   const [qualityPreset, setQualityPreset] = useState(desktopPreferences.preset);
   const [fpsLimit, setFpsLimit] = useState(desktopPreferences.fps);
   const [clipboardSync, setClipboardSync] = useState(false);
   const clipboardSyncRef = useRef(false);
   clipboardSyncRef.current = clipboardSync;
   const [controlAcknowledged, setControlAcknowledged] = useState(false);
+  // Agent 是否支持原生触摸注入（由 input-ack 通告）。旧版 Agent 不带该字段，
+  // 此时保持 null = 「未知」，不弹任何提示，避免对旧版本误报。
+  const [nativeTouchSupported, setNativeTouchSupported] = useState(null);
   const [stats, setStats] = useState({
     rtt: 0,
     local: '',
@@ -132,11 +138,15 @@ export default function RemoteDesktopPage() {
       || payload.type === 'wheel'
       || ((payload.type === 'pointer-contact' || payload.type === 'touch-contact') && payload.action === 'move');
     const fastChannel = pointerChannelRef.current;
+    // 移动类事件优先走不可靠通道；但按钮/首尾帧等「必须送达」的包即使被显式
+    // 要求可靠，也不应该因为高频通道拥塞就整包丢弃，因此兜底到可靠通道。
     const channel = !reliable && highFrequency && fastChannel?.readyState === 'open'
       ? fastChannel
       : channelRef.current;
     if (!controlEnabled || channel?.readyState !== 'open') return false;
-    if (highFrequency && channel.bufferedAmount > 16 * 1024) return false;
+    // 丢弃阈值只作用于不可靠通道：可靠通道上的移动帧不能丢，否则触摸拖动的
+    // 首尾位置会缺失。不可靠通道拥塞时直接丢弃最新帧，下一帧会覆盖。
+    if (highFrequency && channel === fastChannel && channel.bufferedAmount > 16 * 1024) return false;
     channel.send(JSON.stringify(payload));
     return true;
   }, [controlEnabled]);
@@ -329,6 +339,7 @@ export default function RemoteDesktopPage() {
     setState('initializing');
     setError('');
     setControlAcknowledged(false);
+    setNativeTouchSupported(null);
     baseProfileRef.current = remoteDesktopProfileForPreset(
       qualityPresetRef.current,
       coarsePointerRef.current,
@@ -395,7 +406,12 @@ export default function RemoteDesktopPage() {
         if (typeof event.data === 'string') {
           try {
             const meta = JSON.parse(event.data);
-            if (meta.type === 'input-ack') setControlAcknowledged(true);
+            if (meta.type === 'input-ack') {
+              setControlAcknowledged(true);
+              // Agent 通告的触摸注入能力。不支持时「直接触摸」会静默失效，
+              // 这里记录一下供 UI 降级提示（缺字段视为不支持，兼容旧 Agent）。
+              if (typeof meta.native_touch === 'boolean') setNativeTouchSupported(meta.native_touch);
+            }
             if (meta.type === 'clipboard') {
               const text = String(meta.text || '');
               lastReceivedClipboardRef.current = text;
@@ -628,6 +644,24 @@ export default function RemoteDesktopPage() {
     if (absolutePointerFrameRef.current) window.cancelAnimationFrame(absolutePointerFrameRef.current);
   }, [clearLongPress]);
 
+  // 滚轮必须用原生非被动监听器。
+  //
+  // React 19 把 root 上的 `wheel`/`touchmove` 注册成 `{ passive: true }`（见
+  // react-dom 的 passiveBrowserEventsSupported 分支），被动监听器里调用
+  // preventDefault 会被浏览器忽略并告警。结果：滚轮既没发给远程，又照样滚动/
+  // 缩放本地页面，手感表现为「滚一下页面跟着跳、远程纹丝不动」。
+  // 因此这里自己 addEventListener(..., { passive: false }) 接管。
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    if (!surface) return undefined;
+    const handleWheel = (event) => {
+      event.preventDefault();
+      sendControl({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY });
+    };
+    surface.addEventListener('wheel', handleWheel, { passive: false });
+    return () => surface.removeEventListener('wheel', handleWheel);
+  }, [sendControl]);
+
   useEffect(() => {
     const closeOnPageHide = (event) => {
       // 进入 bfcache（persisted）意味着页面可能被原样恢复，此时销毁会话会在
@@ -717,7 +751,12 @@ export default function RemoteDesktopPage() {
   };
 
   const sendTrackpadButton = (action, button = 0) => (
-    sendControl(trackpadButtonMessage(action, button), { reliable: true })
+    sendControl({
+      ...trackpadButtonMessage(action, button),
+      // 附带当前虚拟光标位置：hover 走不可靠通道、按钮走可靠通道，两者到达
+      // 顺序不保证；只发按钮会让 Agent 在光标还没移到位时就点下去。
+      position: { ...cursorPositionRef.current },
+    }, { reliable: true })
   );
 
   // M4: 任何失败终态（Agent 端显式报错、通道关闭、ICE 失败）都会通过 state
@@ -784,6 +823,10 @@ export default function RemoteDesktopPage() {
     };
   }, [clipboardSync, sendControl]);
 
+  // 触摸手势的「移动」走不可靠通道（与鼠标 hover 同一条），按钮与首尾帧走
+  // 可靠通道。手机上 touchmove 是 60–120Hz，全部塞进有序可靠通道会让触摸事件
+  // 在 SCTP 发送队列里排队，手指停下后指针还要继续滑一段（越拖越飘的主因）。
+  // 移动帧丢失无副作用：下一帧会带来更新的绝对坐标。
   const sendTouchContact = (position, action) => {
     if (!position) return false;
     if (absolutePointerFrameRef.current) {
@@ -792,17 +835,29 @@ export default function RemoteDesktopPage() {
       pendingAbsolutePointerRef.current = null;
     }
     cursorPositionRef.current = position;
-    return sendControl({ type: 'touch-contact', ...position, action }, { reliable: true });
+    const moving = action === 'move';
+    return sendControl(
+      { type: 'touch-contact', ...position, action },
+      { reliable: !moving },
+    );
   };
 
+  // 触摸手势进行中，浏览器仍会按 300ms 规则补发兼容鼠标事件（mousemove /
+  // mousedown / mouseup）。只用「触摸后 800ms」的时间窗挡不住长按拖动，
+  // 中途合成的 mousemove 会与 touch-contact 抢同一个光标，表现为拖动时
+  // 指针跳回手指按下点。这里在窗口之外再按「手势是否仍在进行」过滤。
+  const suppressSyntheticMouse = () => (
+    Boolean(touchGestureRef.current) || performance.now() < ignoreMouseUntilRef.current
+  );
+
   const handlePointerMove = (event) => {
-    if (performance.now() < ignoreMouseUntilRef.current) return;
+    if (suppressSyntheticMouse()) return;
     const position = pointerPosition(event);
     if (position) scheduleAbsolutePointer(position);
   };
 
   const handleMouse = (event, action) => {
-    if (performance.now() < ignoreMouseUntilRef.current) return;
+    if (suppressSyntheticMouse()) return;
     event.preventDefault();
     surfaceRef.current?.focus();
     const position = pointerPosition(event);
@@ -1104,6 +1159,18 @@ export default function RemoteDesktopPage() {
     commitRemoteText(event.target.value);
   };
 
+  const toggleTouchInputMode = useCallback(() => {
+    setTouchInputMode((mode) => {
+      const next = mode === 'trackpad' ? 'direct' : 'trackpad';
+      writeDesktopPreferences({
+        preset: qualityPresetRef.current,
+        fps: fpsLimitRef.current,
+        touchMode: next,
+      });
+      return next;
+    });
+  }, []);
+
   const toggleFullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
     else desktopAreaRef.current?.requestFullscreen?.();
@@ -1119,7 +1186,11 @@ export default function RemoteDesktopPage() {
   const applyQualityPreset = useCallback((presetId) => {
     qualityPresetRef.current = presetId;
     setQualityPreset(presetId);
-    writeDesktopPreferences({ preset: presetId, fps: fpsLimitRef.current });
+    writeDesktopPreferences({
+      preset: presetId,
+      fps: fpsLimitRef.current,
+      touchMode: touchModeRef.current,
+    });
     const profile = remoteDesktopProfileForPreset(presetId, coarsePointerRef.current, fpsLimitRef.current);
     baseProfileRef.current = profile;
     streamProfileRef.current = profile;
@@ -1136,7 +1207,11 @@ export default function RemoteDesktopPage() {
     const normalized = normalizedDesktopFps(nextFps);
     fpsLimitRef.current = normalized;
     setFpsLimit(normalized);
-    writeDesktopPreferences({ preset: qualityPresetRef.current, fps: normalized });
+    writeDesktopPreferences({
+      preset: qualityPresetRef.current,
+      fps: normalized,
+      touchMode: touchModeRef.current,
+    });
     const profile = remoteDesktopProfileForPreset(qualityPresetRef.current, coarsePointerRef.current, normalized);
     baseProfileRef.current = profile;
     streamProfileRef.current = profile;
@@ -1186,10 +1261,15 @@ export default function RemoteDesktopPage() {
           <Button
             size="sm"
             variant="secondary"
-            onClick={() => setTouchInputMode(mode => mode === 'trackpad' ? 'direct' : 'trackpad')}
+            onClick={toggleTouchInputMode}
           >
             {touchInputMode === 'trackpad' ? '触控板' : '直接触摸'}
           </Button>
+          {touchInputMode === 'direct' && nativeTouchSupported === false && (
+            <span className="text-[11px] text-kumo-warning">
+              主机不支持原生触摸注入，已按鼠标模拟
+            </span>
+          )}
           <Button size="sm" variant="secondary" onClick={toggleFillMode}>
             {fillMode === 'cover' ? '填满' : '适应'}
           </Button>
@@ -1233,7 +1313,6 @@ export default function RemoteDesktopPage() {
           onMouseDown={(event) => handleMouse(event, 'down')}
           onMouseUp={(event) => handleMouse(event, 'up')}
           onContextMenu={(event) => event.preventDefault()}
-          onWheel={(event) => { event.preventDefault(); sendControl({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY }); }}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -1311,7 +1390,7 @@ export default function RemoteDesktopPage() {
                 >
                   {clipboardSync ? '自动' : '手动'}
                 </Button>
-                <Button size="sm" variant="secondary" onClick={() => setTouchInputMode(mode => mode === 'trackpad' ? 'direct' : 'trackpad')}>
+                <Button size="sm" variant="secondary" onClick={toggleTouchInputMode}>
                   {touchInputMode === 'trackpad' ? '触控板' : '直接触摸'}
                 </Button>
                 <Button size="sm" variant="secondary" onClick={toggleFillMode}>

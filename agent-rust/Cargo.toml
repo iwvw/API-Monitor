@@ -1,6 +1,6 @@
 [package]
 name = "api-monitor-agent"
-version = "0.6.63"
+version = "0.6.64"
 edition = "2021"
 
 [dependencies]
@@ -59,6 +59,8 @@ windows = { version = "0.62", features = [
 ] }
 windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_Input_Pointer",
   "Win32_UI_WindowsAndMessaging",
   "Win32_System_Threading",
