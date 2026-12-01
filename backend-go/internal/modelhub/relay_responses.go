@@ -758,6 +758,9 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 	// 重试整轮，最多 endpointRetryRounds 轮，期间客户端保持等待状态。
 	var res *relayLoopResult
 	failCodes := []int{}
+	// anyNoResponse 记录本轮是否有任一候选「一次 HTTP 响应都没拿到」：
+	// failCodes 里的 502 可能是网关合成值，端点级聚合不能据此声称上游返回了 502。
+	anyNoResponse := false
 	var lastRes *relayLoopResult
 	retryRoundFinished := false
 	// rateLimitBudget 是「429 等待重试」的本请求剩余预算；任一候选开启等待重试时启用。
@@ -784,6 +787,7 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 			lastRes = nil
 		}
 		failCodes = failCodes[:0]
+		anyNoResponse = false
 		retryRoundCancelled := false
 		candCount := len(endpointCandidates)
 		for k := 0; k < candCount; k++ {
@@ -867,6 +871,9 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 				requestStarted: requestStarted,
 			})
 			// 记录该候选的尝试结果（端点名 + 状态码 + 最终使用的 key 序号），供前端展示迁移趋势。
+			if res.noResponse {
+				anyNoResponse = true
+			}
 			lastTried = &cand
 			stepStatus := res.statusCode
 			if stepStatus == 0 && res.resp != nil {
@@ -966,16 +973,25 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		msg := fmt.Sprintf("网关无可用渠道（模型 %s）", model)
-		if allSame && first >= 400 && first < 600 {
-			failStatus = first
-			msg = fmt.Sprintf("网关无可用渠道（模型 %s）：所有端点均返回 HTTP %d", model, first)
-		}
-		// 透传最后一次失败捕获到的上游真实原因，避免根因被网关合成文案吞掉。
+		// 有一条候选是「一次 HTTP 响应都没拿到」时，failCodes 里的 502 是网关兜底值，
+		// 不能声称「上游返回 502」（否则会把对端掐断连接误报成上游 502，见 noResponse）。
 		var upstreamDetail string
 		if res != nil {
 			upstreamDetail = res.upstreamErrBody
+			if anyNoResponse {
+				upstreamDetail = transportFailureDetail(res, upstreamDetail)
+			}
 		}
-		msg = aggregatedUnavailableMessage(msg, upstreamDetail)
+		if anyNoResponse {
+			msg = aggregatedUnavailableMessage(fmt.Sprintf(
+				"网关无可用渠道（模型 %s）：上游未返回 HTTP 响应（连接被对端重置或提前关闭）", model), upstreamDetail)
+		} else if allSame && first >= 400 && first < 600 {
+			failStatus = first
+			msg = fmt.Sprintf("网关无可用渠道（模型 %s）：所有端点均返回 HTTP %d", model, first)
+			msg = aggregatedUnavailableMessage(msg, upstreamDetail)
+		} else {
+			msg = aggregatedUnavailableMessage(msg, upstreamDetail)
+		}
 		errBody, _ := json.Marshal(map[string]interface{}{
 			"error": map[string]string{"message": msg, "type": "service_unavailable"},
 		})
@@ -1007,7 +1023,7 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 			Message:  msg,
 			Response: errorResponseForLog(errBody, failStatus),
 		}, res.realModel)
-		writeRelayUnavailable(w, model, failCodes, upstreamDetail)
+		writeRelayUnavailableWithCause(w, model, failCodes, upstreamDetail, anyNoResponse)
 		return
 	}
 	if lastRes != nil && lastRes.resp != nil {

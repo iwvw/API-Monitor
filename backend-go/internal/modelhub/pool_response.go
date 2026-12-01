@@ -78,10 +78,37 @@ func jsonBodyHasTopLevelError(body []byte) bool {
 	return string(bytes.TrimSpace(raw)) != "null"
 }
 
+// describeTransportFailure 把底层传输错误（EOF / connection reset / do 请求失败等）
+// 转成面向排障的一句话：明确写出「连接被对端重置/提前关闭」，而不是让调用方把它
+// 误读成上游返回了某个 HTTP 状态码。空错误返回空串。
+func describeTransportFailure(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.TrimSpace(err.Error()) == "" {
+		return nil
+	}
+	// %w 保留原始错误链：调用方仍可用 errors.Is/As 判断（如 context.Canceled）。
+	return fmt.Errorf("上游连接被对端重置或提前关闭，未返回 HTTP 响应：%w", err)
+}
+
+// transportFailureDetail 组装「未拿到 HTTP 响应」时的失败详情：优先透传上游错误体
+// 片段，没有则用底层传输错误原文（截断），保证客户端至少能看到连接层根因。
+func transportFailureDetail(res *relayLoopResult, upstreamDetail string) string {
+	if d := strings.TrimSpace(upstreamDetail); d != "" {
+		return d
+	}
+	if res == nil || res.lastErr == nil {
+		return ""
+	}
+	return truncateForLog(strings.TrimSpace(res.lastErr.Error()), relayErrorBodyLimit)
+}
+
 // unavailableStatusCode 在所有候选端点均失败后，根据各端点失败码聚合决定返回给客户端的
-// 状态码：全一致（如全部 429）→ 透传该码；不一致 → 503。供调用方在自己写响应时使用。
-func unavailableStatusCode(model string, failCodes []int) int {
-	if len(failCodes) > 0 {
+// 状态码：全一致（如全部 429）→ 透传该码；不一致或存在「未拿到 HTTP 响应」的候选 → 503。
+// 供调用方在自己写响应时使用。
+func unavailableStatusCode(model string, failCodes []int, anyNoResponse bool) int {
+	if len(failCodes) > 0 && !anyNoResponse {
 		first := failCodes[0]
 		allSame := true
 		for _, c := range failCodes[1:] {
@@ -106,7 +133,16 @@ func unavailableStatusCode(model string, failCodes []int) int {
 //
 // 这类「所有渠道耗尽」属于网关自身状态，不额外写入调用日志（各尝试已在 relayLoop 内记录）。
 func writeRelayUnavailable(w http.ResponseWriter, model string, failCodes []int, detail string) {
-	if len(failCodes) > 0 {
+	writeRelayUnavailableWithCause(w, model, failCodes, detail, false)
+}
+
+// writeRelayUnavailableWithCause 与 writeRelayUnavailable 相同，额外接受
+// anyNoResponse：所有候选里只要有一条是「一次 HTTP 响应都没拿到」（连接被重置/
+// 对端直接掐断连接，见 relayLoopResult.noResponse），就不能声称「所有端点均返回
+// HTTP N」——那个 N（通常是 relayLoop 兜底的 502）是网关合成的，会误导排查
+// （实测：下游入口限制请求体大小时会直接 destroy socket，真正原因一个字都看不到）。
+func writeRelayUnavailableWithCause(w http.ResponseWriter, model string, failCodes []int, detail string, anyNoResponse bool) {
+	if len(failCodes) > 0 && !anyNoResponse {
 		first := failCodes[0]
 		allSame := true
 		for _, c := range failCodes[1:] {
@@ -123,9 +159,14 @@ func writeRelayUnavailable(w http.ResponseWriter, model string, failCodes []int,
 			return
 		}
 	}
+	msg := aggregatedUnavailableMessage(fmt.Sprintf("网关无可用渠道（模型 %s）", model), detail)
+	if anyNoResponse {
+		msg = aggregatedUnavailableMessage(fmt.Sprintf(
+			"网关无可用渠道（模型 %s）：上游未返回 HTTP 响应（连接被对端重置或提前关闭）", model), detail)
+	}
 	response.JSON(w, http.StatusServiceUnavailable, map[string]interface{}{
 		"error": map[string]string{
-			"message": aggregatedUnavailableMessage(fmt.Sprintf("网关无可用渠道（模型 %s）", model), detail),
+			"message": msg,
 			"type":    "service_unavailable",
 		},
 	})

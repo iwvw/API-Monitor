@@ -696,6 +696,11 @@ func (s *Service) relayLoop(p relayLoopParams) *relayLoopResult {
 
 	if lastErr != nil && resp == nil {
 		res.lastErr = lastErr
+		// 一次 HTTP 响应都没拿到（连接被重置/提前关闭/连接失败）：statusCode 里的 502
+		// 是网关合成值，标 noResponse 让端点级聚合别声称「上游返回 502」。
+		if !sawResponse {
+			res.noResponse = true
+		}
 		if errors.Is(lastErr, context.Canceled) {
 			res.clientCancelled = true
 		}
@@ -733,6 +738,7 @@ func (s *Service) relayLoop(p relayLoopParams) *relayLoopResult {
 		}
 		res.statusCode = http.StatusBadGateway
 		res.endpointExhausted = true
+		res.noResponse = !sawResponse
 		s.recordRelayError(RelayErrorRecord{
 			Route: p.route, Kind: "bad_gateway",
 			Endpoint: selected.Name, EndpointID: selected.ID,

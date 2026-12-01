@@ -272,14 +272,14 @@ type relayLoopResult struct {
 	// 此时 resp 为 nil，statusCode 里的 502 只是网关合成的兜底值，并非上游真的返回了
 	// 502。端点级聚合错误文案必须据此区分，否则会把「对端掐断连接」误报成
 	// 「所有端点均返回 HTTP 502」（实测：下游 4MB 请求体上限会直接 destroy socket）。
-	noResponse      bool
-	ttfbMs          int64
-	lastProxy       string
-	lastKeyIndex    int
-	stepKeyIndex    int // 本候选最近一次尝试实际使用的 key 序号（含失败尝试），供 failover 路径每步展示
-	attempt         int
-	egressIP        string // 请求实际从哪个出口/代理发出（随循环内选中的代理更新）
-	startTime       time.Time
-	cancel          context.CancelFunc
-	retryBody       []byte // 最近一次 429 的响应体，供 rateLimitRetryWaitFor 解析 Google RetryInfo 延迟
+	noResponse   bool
+	ttfbMs       int64
+	lastProxy    string
+	lastKeyIndex int
+	stepKeyIndex int // 本候选最近一次尝试实际使用的 key 序号（含失败尝试），供 failover 路径每步展示
+	attempt      int
+	egressIP     string // 请求实际从哪个出口/代理发出（随循环内选中的代理更新）
+	startTime    time.Time
+	cancel       context.CancelFunc
+	retryBody    []byte // 最近一次 429 的响应体，供 rateLimitRetryWaitFor 解析 Google RetryInfo 延迟
 }

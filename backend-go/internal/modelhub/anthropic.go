@@ -434,6 +434,9 @@ func (s *Service) relayChatOpenAI(ctx context.Context, r *http.Request, bodyByte
 	// 重试整轮，最多 endpointRetryRounds 轮，期间客户端保持等待状态。
 	var res *relayLoopResult
 	failCodes := []int{}
+	// anyNoResponse 记录本轮是否有任一候选「一次 HTTP 响应都没拿到」：
+	// failCodes 里的 502 可能是网关合成值，端点级聚合不能据此声称上游返回了 502。
+	anyNoResponse := false
 	var lastRes *relayLoopResult
 	retryRoundFinished := false
 	// failoverSteps 记录本轮请求逐个尝试过的端点与状态码，前端据此展示迁移趋势。
@@ -451,6 +454,7 @@ func (s *Service) relayChatOpenAI(ctx context.Context, r *http.Request, bodyByte
 			lastRes = nil
 		}
 		failCodes = failCodes[:0]
+		anyNoResponse = false
 		retryRoundCancelled := false
 		candCount := len(endpointCandidates)
 		for k := 0; k < candCount; k++ {
@@ -493,6 +497,9 @@ func (s *Service) relayChatOpenAI(ctx context.Context, r *http.Request, bodyByte
 				requestStarted: requestStarted,
 			})
 			// 记录该候选的尝试结果（端点名 + 状态码 + 最终使用的 key 序号），供前端展示迁移趋势。
+			if res.noResponse {
+				anyNoResponse = true
+			}
 			lastTried = &cand
 			stepStatus := res.statusCode
 			if stepStatus == 0 && res.resp != nil {
@@ -561,12 +568,19 @@ func (s *Service) relayChatOpenAI(ctx context.Context, r *http.Request, bodyByte
 	}
 	// 全部候选端点均已失败（重试轮耗尽或客户端断开）：聚合错误决定返回给客户端的状态码。
 	if len(endpointCandidates) > 0 && len(failCodes) == len(endpointCandidates) {
-		status := unavailableStatusCode(model, failCodes)
+		// 有一条候选是「一次 HTTP 响应都没拿到」时，failCodes 里的 502 是网关兜底值，
+		// 不能声称「上游返回 502」（否则会把对端掐断连接误报成上游 502，见 noResponse）。
+		status := unavailableStatusCode(model, failCodes, anyNoResponse)
 		msg := fmt.Sprintf("网关无可用渠道（模型 %s）", model)
 		// 透传最后一次失败捕获到的上游真实原因，避免根因被网关合成文案吞掉。
 		upstreamDetail := ""
 		if res != nil {
 			upstreamDetail = res.upstreamErrBody
+			if anyNoResponse {
+				status = http.StatusServiceUnavailable
+				upstreamDetail = transportFailureDetail(res, upstreamDetail)
+				msg = fmt.Sprintf("网关无可用渠道（模型 %s）：上游未返回 HTTP 响应（连接被对端重置或提前关闭）", model)
+			}
 			msg = aggregatedUnavailableMessage(msg, upstreamDetail)
 		}
 		// 整链失败：切换过程不落日志，这里按「最终结果」聚合为一条，
