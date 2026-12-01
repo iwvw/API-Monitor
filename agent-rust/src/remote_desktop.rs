@@ -121,6 +121,10 @@ mod windows_impl {
     /// 到更高容量,一次偏低估计会永久锁死;留 1.5 倍余量让它能逐步回升。
     const REMB_PROBE_NUM: u32 = 3;
     const REMB_PROBE_DEN: u32 = 2;
+    /// 控制协议版本。桌面客户端接入时用于判断能力集是否兼容。
+    const PROTOCOL_VERSION: u32 = 1;
+    /// 多显示器选择上限;超出范围会被夹到已枚举的最后一块屏。
+    const MAX_MONITORS: u32 = 8;
     const RTP_CLOCK_RATE: u128 = 90_000;
     const RTP_PACKET_MTU: usize = 1_200;
     const RTP_HEADER_SIZE: usize = 12;
@@ -275,6 +279,8 @@ mod windows_impl {
         pub bitrate: Option<u32>,
         #[serde(alias = "maxLongEdge")]
         pub max_long_edge: Option<u32>,
+        /// 初始显示器索引(0 起)。
+        pub monitor: Option<u32>,
     }
 
     #[derive(Debug, Deserialize)]
@@ -312,6 +318,10 @@ mod windows_impl {
                     .max_long_edge
                     .map(|edge| edge.clamp(MIN_MAX_LONG_EDGE, MAX_MAX_LONG_EDGE))
                     .unwrap_or(default.max_long_edge),
+                monitor: self
+                    .monitor
+                    .unwrap_or(default.monitor)
+                    .min(MAX_MONITORS - 1),
             }
         }
     }
@@ -366,6 +376,8 @@ mod windows_impl {
         bitrate: u32,
         /// 编码长边上限；0 表示使用 DEFAULT_MAX_LONG_EDGE。
         max_long_edge: u32,
+        /// 采集的显示器索引(与系统枚举顺序一致);切换会重启采集。
+        monitor: u32,
     }
 
     impl StreamProfile {
@@ -385,6 +397,7 @@ mod windows_impl {
                 fps: 30,
                 bitrate: 6_000_000,
                 max_long_edge: 0,
+                monitor: 0,
             }
         }
     }
@@ -885,6 +898,7 @@ mod windows_impl {
                             let Ok(value) = serde_json::from_slice::<Value>(&message.data) else {
                                 continue;
                             };
+                            let is_video_config = value.get("type").and_then(Value::as_str) == Some("video-config");
                             let pointer_sequence = pointer_message_sequence(&value);
                             if !handle_channel_message(
                                 value,
@@ -895,6 +909,14 @@ mod windows_impl {
                                 &absolute_pointer,
                             ) {
                                 continue;
+                            }
+                            if is_video_config {
+                                let applied = profile.lock().map(|item| *item).ok();
+                                if let Some(applied) = applied {
+                                    let _ = channel
+                                        .send_text(&video_status_message(applied).to_string())
+                                        .await;
+                                }
                             }
                             if let Some(sequence) = pointer_sequence {
                                 if let Some(position) =
@@ -922,6 +944,17 @@ mod windows_impl {
                                 continue;
                             }
                             spawn_clipboard_watcher(channel.clone(), stop.clone());
+                            // 版本化能力握手 + 当前档位回执:桌面客户端直连时据此
+                            // 发现显示器/档位/输入能力,而不是依赖本地硬编码。
+                            let _ = channel
+                                .send_text(&capabilities_message().to_string())
+                                .await;
+                            let applied = profile.lock().map(|item| *item).ok();
+                            if let Some(applied) = applied {
+                                let _ = channel
+                                    .send_text(&video_status_message(applied).to_string())
+                                    .await;
+                            }
                             emit_signal(&outbound, &session_id, None, Some("connected")).await;
                             if !stream_started.swap(true, Ordering::SeqCst) {
                                 let sender = rtp_sender.lock().await.clone();
@@ -1403,19 +1436,24 @@ mod windows_impl {
         remb_limit: Arc<AtomicU32>,
         sample_tx: tokio::sync::mpsc::Sender<EncodedVideoSample>,
     ) -> Result<(), String> {
-        let (session, frames) = capture::start(
+        let mut current_monitor = resolve_monitor(
+            profile
+                .lock()
+                .map(|item| item.monitor)
+                .unwrap_or(0),
+        );
+        // 不把系统光标烧进视频帧。前端渲染一层覆盖光标（位置由本地输入即时
+        // 驱动，并由本会话的 pointer-position 回传校正），因此采集侧必须关闭，
+        // 否则会出现「帧内光标 + 覆盖层」双光标。
+        let (mut session, mut frames) = capture::start(
             CaptureConfig {
-                target: CaptureTarget::Monitor(0),
-                // 不把系统光标烧进视频帧。前端渲染一层覆盖光标（位置由本地
-                // 输入即时驱动，并由本会话的 pointer-position 回传校正），因此
-                // 采集侧必须关闭，否则会出现「帧内光标 + 覆盖层」双光标。
-                // 注意：采集关闭后，若前端没有绘制覆盖层，远程光标将完全不可见。
+                target: CaptureTarget::Monitor(current_monitor as usize),
                 capture_cursor: false,
             },
             1,
         )
         .map_err(|err| format!("start Windows Graphics Capture: {err}"))?;
-        if let Ok((x, y, width, height)) = capture::monitor_geometry(0) {
+        if let Ok((x, y, width, height)) = capture::monitor_geometry(current_monitor as usize) {
             if let Ok(mut current) = geometry.lock() {
                 *current = DesktopGeometry {
                     x,
@@ -1431,6 +1469,43 @@ mod windows_impl {
         let mut encoded_profile = StreamProfile::default();
         let mut last_encoded_timestamp = Duration::ZERO;
         while !stop.load(Ordering::Relaxed) {
+            // 显示器热切换：重启 WGC 采集会话并重建编码器（分辨率通常变化）。
+            // 旧会话在新会话创建成功后由 `_capture_session` 赋值自动释放。
+            let desired_monitor = resolve_monitor(
+                profile
+                    .lock()
+                    .map(|item| item.monitor)
+                    .unwrap_or(current_monitor),
+            );
+            if desired_monitor != current_monitor {
+                let (new_session, new_frames) = capture::start(
+                    CaptureConfig {
+                        target: CaptureTarget::Monitor(desired_monitor as usize),
+                        capture_cursor: false,
+                    },
+                    1,
+                )
+                .map_err(|err| {
+                    format!("restart Windows Graphics Capture for monitor {desired_monitor}: {err}")
+                })?;
+                session = new_session;
+                frames = new_frames;
+                current_monitor = desired_monitor;
+                if let Ok((x, y, width, height)) =
+                    capture::monitor_geometry(current_monitor as usize)
+                {
+                    if let Ok(mut current) = geometry.lock() {
+                        *current = DesktopGeometry {
+                            x,
+                            y,
+                            width,
+                            height,
+                        };
+                    }
+                }
+                // 新采集源从关键帧开始，避免解码器沿用旧屏参考帧。
+                force_keyframe.store(true, Ordering::Release);
+            }
             let frame = match frames.recv_timeout(Duration::from_millis(250)) {
                 Ok(frame) => frame,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1659,6 +1734,87 @@ mod windows_impl {
         profile
     }
 
+    /// 已连接的显示器数量(按系统枚举顺序,遇到第一个不存在的索引即停止)。
+    fn monitor_count() -> u32 {
+        let mut count = 0;
+        for index in 0..MAX_MONITORS as usize {
+            if capture::monitor_geometry(index).is_ok() {
+                count = index as u32 + 1;
+            } else {
+                break;
+            }
+        }
+        count
+    }
+
+    /// 把客户端给的显示器索引夹到实际存在的范围内。没有任何显示器时返回 0,
+    /// 由 `capture::start` 给出明确错误,而不是 panic。
+    fn resolve_monitor(index: u32) -> u32 {
+        let count = monitor_count();
+        if count == 0 {
+            0
+        } else {
+            index.min(count - 1)
+        }
+    }
+
+    /// 供控制协议 `capabilities` 使用的显示器清单。
+    fn monitor_capabilities() -> Vec<Value> {
+        let mut monitors = Vec::new();
+        for index in 0..MAX_MONITORS as usize {
+            let Ok((x, y, width, height)) = capture::monitor_geometry(index) else {
+                break;
+            };
+            monitors.push(json!({
+                "index": index,
+                "x": x,
+                "y": y,
+                "width": width,
+                "height": height,
+            }));
+        }
+        monitors
+    }
+
+    /// 控制协议版本化能力握手。桌面客户端据此决定可用的档位、显示器与输入能力,
+    /// 不需要硬编码本端实现细节。
+    fn capabilities_message() -> Value {
+        json!({
+            "type": "capabilities",
+            "protocol": PROTOCOL_VERSION,
+            "native_touch": native_touch_available(),
+            "video": {
+                "maxFps": TARGET_FPS,
+                "fpsOptions": [30, 60],
+                "bitrateMin": 3_000_000u32,
+                "bitrateMax": 40_000_000u32,
+                "maxLongEdgeMin": MIN_MAX_LONG_EDGE,
+                "maxLongEdgeMax": MAX_MAX_LONG_EDGE,
+            },
+            "monitors": monitor_capabilities(),
+            "features": [
+                "video",
+                "pointer",
+                "touch",
+                "keyboard",
+                "clipboard",
+                "monitor-switch",
+            ],
+        })
+    }
+
+    /// 当前生效的视频档位回执。`video-config` 应用后发送,客户端可据此确认
+    /// Agent 实际采用的 fps/码率/长边/显示器,而不是只依赖本地期望值。
+    fn video_status_message(profile: StreamProfile) -> Value {
+        json!({
+            "type": "video-status",
+            "fps": profile.fps,
+            "bitrate": profile.bitrate,
+            "maxLongEdge": profile.effective_max_long_edge(),
+            "monitor": profile.monitor,
+        })
+    }
+
     fn should_encode_frame(last: Duration, current: Duration, fps: u32) -> bool {
         let target = Duration::from_nanos(1_000_000_000 / fps.clamp(1, TARGET_FPS) as u64);
         // Capture clocks and nominal refresh rates are not exact: a 60 Hz
@@ -1743,12 +1899,17 @@ mod windows_impl {
                 .get("maxLongEdge")
                 .and_then(Value::as_u64)
                 .map(|edge| edge.clamp(MIN_MAX_LONG_EDGE as u64, MAX_MAX_LONG_EDGE as u64) as u32);
+            let requested_monitor = value
+                .get("monitor")
+                .and_then(Value::as_u64)
+                .map(|index| (index as u32).min(MAX_MONITORS - 1));
             if let Ok(mut current) = profile.lock() {
                 let max_long_edge = requested_max_long_edge.unwrap_or(current.max_long_edge);
                 *current = StreamProfile {
                     fps,
                     bitrate,
                     max_long_edge,
+                    monitor: requested_monitor.unwrap_or(current.monitor),
                 };
             }
             return true;
@@ -2487,6 +2648,7 @@ mod windows_impl {
                     fps: 10,
                     bitrate: 50_000_000,
                     max_long_edge: 0,
+                    monitor: 0,
                 },
             );
             assert_eq!(config.fps, 30);
@@ -2508,6 +2670,7 @@ mod windows_impl {
                     fps: 30,
                     bitrate: 50_000_000,
                     max_long_edge: 0,
+                    monitor: 0,
                 },
             );
             assert_eq!(config.bitrate, NATIVE_BITRATE_1080P);
@@ -2521,6 +2684,7 @@ mod windows_impl {
                     fps: 30,
                     bitrate: 6_000_000,
                     max_long_edge: 0,
+                    monitor: 0,
                 }
             );
         }
@@ -2570,6 +2734,7 @@ mod windows_impl {
                 fps: Some(60),
                 bitrate: Some(12_000_000),
                 max_long_edge: Some(1_920),
+                monitor: None,
             }
             .to_stream_profile();
             assert_eq!(profile.fps, 60);
@@ -2581,6 +2746,7 @@ mod windows_impl {
                 fps: Some(144),
                 bitrate: Some(999_000_000),
                 max_long_edge: Some(9_999),
+                monitor: None,
             }
             .to_stream_profile();
             assert_eq!(profile.fps, TARGET_FPS);
@@ -2592,6 +2758,7 @@ mod windows_impl {
                 fps: Some(5),
                 bitrate: Some(1),
                 max_long_edge: Some(1),
+                monitor: None,
             }
             .to_stream_profile();
             assert_eq!(profile.fps, 30);
@@ -2603,6 +2770,22 @@ mod windows_impl {
             assert_eq!(profile.fps, StreamProfile::default().fps);
             assert_eq!(profile.max_long_edge, 0);
         }
+
+        #[test]
+        fn video_status_reports_the_applied_profile() {
+            let status = video_status_message(StreamProfile {
+                fps: 60,
+                bitrate: 12_000_000,
+                max_long_edge: 1920,
+                monitor: 2,
+            });
+            assert_eq!(status["type"], "video-status");
+            assert_eq!(status["fps"], 60);
+            assert_eq!(status["bitrate"], 12_000_000);
+            assert_eq!(status["maxLongEdge"], 1920);
+            assert_eq!(status["monitor"], 2);
+        }
+
 
         /// 面板（Go）下发的 JSON 使用 camelCase（`maxLongEdge`），而本结构体字段是
         /// snake_case。若不做 rename，`maxLongEdge` 会被 serde 静默丢弃、初始分辨率
@@ -2708,6 +2891,7 @@ mod windows_impl {
                 fps: 30,
                 bitrate: 20_000_000,
                 max_long_edge: 0,
+                monitor: 0,
             };
             // No estimate yet: leave the profile alone.
             assert_eq!(clamp_bitrate_to_remb(profile, 0).bitrate, 20_000_000);
@@ -2727,6 +2911,7 @@ mod windows_impl {
                 fps: 60,
                 bitrate: 32_000_000,
                 max_long_edge: 3840,
+                monitor: 0,
             };
             // A conservative 1.5 Mbps estimate must not pin the encoder there;
             // 1.5x headroom lands at 2.25 Mbps which is then floored to 6 Mbps.
@@ -2745,6 +2930,7 @@ mod windows_impl {
                 fps: 30,
                 bitrate: 6_000_000,
                 max_long_edge: 1920,
+                monitor: 0,
             };
             // 6 Mbps profile stays 6 Mbps regardless of a low or high estimate.
             assert_eq!(clamp_bitrate_to_remb(low, 1_500_000).bitrate, 6_000_000);
@@ -2754,6 +2940,7 @@ mod windows_impl {
                 fps: 30,
                 bitrate: 3_000_000,
                 max_long_edge: 1280,
+                monitor: 0,
             };
             assert_eq!(clamp_bitrate_to_remb(manual, 1_500_000).bitrate, 3_000_000);
         }
