@@ -1772,14 +1772,19 @@ mod windows_impl {
                 move_pointer_absolute(px, py)
             }
             "pointer-contact" => {
+                // 按钮帧必须送达：只推进序号，绝不用它做丢弃判断。
+                absolute_pointer.advance(&value);
                 let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
                 handle_pointer_contact(enigo, &value, geometry)
             }
             "touch-contact" => {
+                absolute_pointer.advance(&value);
                 let geometry = geometry.lock().map(|item| *item).unwrap_or_default();
                 handle_touch_contact(enigo, &value, geometry, touch_contact)
             }
             "pointer-relative" => {
+                // 相对位移同样不可丢：丢掉一份增量光标就永久少走一段。
+                absolute_pointer.advance(&value);
                 let (dx, dy) = pointer_delta(&value);
                 (dx != 0 || dy != 0) && move_pointer_relative(dx, dy)
             }
@@ -2011,20 +2016,44 @@ mod windows_impl {
     }
 
     impl AbsolutePointerGuard {
+        fn parse_sequence(value: &Value) -> Option<u32> {
+            value.get("sequence").and_then(Value::as_u64).map(|s| s as u32)
+        }
+
+        /// 该帧的序号是否比已处理的更旧。
+        fn is_older(&self, sequence: u32) -> bool {
+            let previous = self.last_sequence.load(Ordering::Acquire);
+            // 序号回绕（u32）按有符号差判断，避免回绕瞬间整段丢弃。
+            previous != 0 && (sequence.wrapping_sub(previous) as i32) <= 0
+        }
+
         /// 返回 true 表示该帧比已处理的更旧，应当丢弃。
+        ///
+        /// 只用于纯位置帧（`pointer` hover）——丢弃它没有任何副作用。
         fn is_stale(&self, value: &Value) -> bool {
-            let Some(sequence) = value.get("sequence").and_then(Value::as_u64) else {
+            let Some(sequence) = Self::parse_sequence(value) else {
                 // 旧版前端不发序号：保持兼容，一律处理。
                 return false;
             };
-            let sequence = sequence as u32;
-            let previous = self.last_sequence.load(Ordering::Acquire);
-            // 序号回绕（u32）按有符号差判断，避免回绕瞬间整段丢弃。
-            if previous != 0 && (sequence.wrapping_sub(previous) as i32) <= 0 {
+            if self.is_older(sequence) {
                 return true;
             }
             self.last_sequence.store(sequence, Ordering::Release);
             false
+        }
+
+        /// 只推进序号、从不丢弃。
+        ///
+        /// 用于按钮与相对移动帧：它们承载状态迁移（按下/抬起），丢弃会让按键
+        /// 卡死或丢位移。推进序号后，迟到的旧 hover 就会被 `is_stale` 丢弃，
+        /// 从而堵住「点击后光标被旧 hover 拽走」的跨通道乱序。
+        fn advance(&self, value: &Value) {
+            let Some(sequence) = Self::parse_sequence(value) else {
+                return;
+            };
+            if !self.is_older(sequence) {
+                self.last_sequence.store(sequence, Ordering::Release);
+            }
         }
     }
 
@@ -2872,6 +2901,32 @@ mod windows_impl {
             assert!(!guard.is_stale(&json!({"sequence": 1})));
             // 回绕后仍能识别过期帧。
             assert!(guard.is_stale(&json!({"sequence": 0})));
+        }
+
+        // 按钮/相对移动帧只推进序号、永不丢弃：丢弃会让按键卡死或丢位移。
+        // 推进后，迟到的旧 hover 必须被识别为过期。
+        #[test]
+        fn contact_frames_advance_the_guard_without_being_dropped() {
+            let guard = AbsolutePointerGuard::default();
+            assert!(!guard.is_stale(&json!({"sequence": 5})));
+            // 按钮帧推进到 9。
+            guard.advance(&json!({"type": "pointer-contact", "sequence": 9}));
+            // 序号 9 之前发出的 hover 迟到 → 丢弃，避免点完光标被拽走。
+            assert!(guard.is_stale(&json!({"sequence": 8})));
+            // 按钮帧本身不会被 is_stale 检查（调用方不会对它调用）。
+            // 更新的 hover 正常接受。
+            assert!(!guard.is_stale(&json!({"sequence": 10})));
+        }
+
+        // advance 不能把序号倒退：乱序的旧按钮帧不得让守卫回退。
+        #[test]
+        fn advance_never_rewinds_the_sequence() {
+            let guard = AbsolutePointerGuard::default();
+            guard.advance(&json!({"sequence": 20}));
+            guard.advance(&json!({"sequence": 12}));
+            // 守卫仍在 20：17 仍属过期。
+            assert!(guard.is_stale(&json!({"sequence": 17})));
+            assert!(!guard.is_stale(&json!({"sequence": 21})));
         }
 
         #[test]

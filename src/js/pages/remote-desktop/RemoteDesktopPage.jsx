@@ -721,6 +721,14 @@ export default function RemoteDesktopPage() {
     );
   };
 
+  // 所有「会移动远程光标」的包共用一个单调序号：hover 走不可靠通道、按钮与
+  // 相对移动走可靠通道，跨通道没有顺序保证。Agent 用该序号丢弃比已处理更旧的
+  // hover，避免点击后光标被迟到的旧 hover 拽走（表现为点偏）。
+  const nextPointerSequence = () => {
+    absolutePointerSequenceRef.current += 1;
+    return absolutePointerSequenceRef.current;
+  };
+
   const flushAbsolutePointer = () => {
     if (absolutePointerFrameRef.current) {
       window.cancelAnimationFrame(absolutePointerFrameRef.current);
@@ -729,14 +737,10 @@ export default function RemoteDesktopPage() {
     const latest = pendingAbsolutePointerRef.current;
     pendingAbsolutePointerRef.current = null;
     if (!latest) return;
-    // hover 走不可靠通道（ordered:false, maxRetransmits:0），UDP 级乱序会让
-    // 旧帧后到，把光标从新位置拽回去——快速划动时表现为指针抖动/回跳。
-    // 附带单调递增序号，由 Agent 丢弃比已处理帧更旧的包。
-    absolutePointerSequenceRef.current += 1;
     sendControl({
       type: 'pointer',
       ...latest,
-      sequence: absolutePointerSequenceRef.current,
+      sequence: nextPointerSequence(),
     });
   };
 
@@ -758,7 +762,13 @@ export default function RemoteDesktopPage() {
       pendingAbsolutePointerRef.current = null;
     }
     cursorPositionRef.current = position;
-    return sendControl({ type: 'pointer-contact', ...position, button, action }, { reliable: true });
+    return sendControl({
+      type: 'pointer-contact',
+      ...position,
+      button,
+      action,
+      sequence: nextPointerSequence(),
+    }, { reliable: true });
   };
 
   // 触控板模式的按钮消息不带坐标:相对移动(pointer-relative)与按钮都走
@@ -888,6 +898,7 @@ export default function RemoteDesktopPage() {
       type: 'pointer-relative',
       dx,
       dy,
+      sequence: nextPointerSequence(),
     }, { reliable: true });
   };
 
