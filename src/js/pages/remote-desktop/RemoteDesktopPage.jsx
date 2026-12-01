@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge } from '@cloudflare/kumo/components/badge';
 import { Button } from '@cloudflare/kumo/components/button';
-import { Select } from '@cloudflare/kumo/components/select';
-import { ChevronUp, DesktopDisplay, Maximize2, Menu, RefreshCw, X } from '../../components/Icons.jsx';
+import { Popover } from '@cloudflare/kumo/components/popover';
+import { DesktopDisplay, Maximize2, Menu, RefreshCw, X } from '../../components/Icons.jsx';
 import {
   DESKTOP_FPS_OPTIONS,
   DESKTOP_QUALITY_PRESETS,
@@ -44,7 +44,6 @@ export default function RemoteDesktopPage() {
   const [videoReady, setVideoReady] = useState(false);
   const [fillMode, setFillMode] = useState('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [fullscreenToolbarOpen, setFullscreenToolbarOpen] = useState(false);
   const [viewTransform, setViewTransform] = useState({ scale: 1, x: 0, y: 0 });
   const [controlEnabled, setControlEnabled] = useState(true);
   // 画质档、帧率与触摸模式从本地偏好恢复：刷新/重连后保持用户选择，而不是
@@ -648,7 +647,6 @@ export default function RemoteDesktopPage() {
   useEffect(() => {
     const syncFullscreen = () => {
       setIsFullscreen(document.fullscreenElement === desktopAreaRef.current);
-      setFullscreenToolbarOpen(false);
     };
     document.addEventListener('fullscreenchange', syncFullscreen);
     return () => document.removeEventListener('fullscreenchange', syncFullscreen);
@@ -1319,84 +1317,121 @@ export default function RemoteDesktopPage() {
     }
   }, []);
 
+  // 控制中心内容:把原先平铺在顶栏的画质/帧率/输入等控件收进 Popover,
+  // 顶栏只保留标题、状态、精简指标与几个高频图标按钮,避免多行换行占空间。
+  const renderControlCenter = () => (
+    <div className="grid gap-3">
+      <div className="grid gap-1">
+        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">连接</div>
+        <Button size="sm" variant={controlEnabled ? 'primary' : 'secondary'} className="w-full justify-start" onClick={() => setControlEnabled(value => !value)}>
+          {controlEnabled ? (controlAcknowledged ? '控制通道正常' : '控制已开启') : '仅观看'}
+        </Button>
+        <Button size="sm" variant="secondary" className="w-full justify-start" icon={<RefreshCw className="h-4 w-4" />} onClick={manualReconnect}>
+          重新连接
+        </Button>
+      </div>
+      <div className="grid gap-1">
+        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">画质</div>
+        <div className="grid grid-cols-3 gap-1">
+          {DESKTOP_QUALITY_PRESETS.map(preset => (
+            <Button
+              key={preset.id}
+              size="sm"
+              variant={qualityPreset === preset.id ? 'primary' : 'secondary'}
+              className="w-full"
+              onClick={() => applyQualityPreset(preset.id)}
+            >
+              {preset.label}
+            </Button>
+          ))}
+        </div>
+        <div className="grid grid-cols-2 gap-1">
+          {DESKTOP_FPS_OPTIONS.map(option => (
+            <Button
+              key={option.id}
+              size="sm"
+              variant={fpsLimit === option.id ? 'primary' : 'secondary'}
+              className="w-full"
+              onClick={() => applyFpsLimit(option.id)}
+            >
+              {option.label}
+            </Button>
+          ))}
+        </div>
+        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={toggleFillMode}>
+          {fillMode === 'cover' ? '画面：填满' : '画面：适应'}
+        </Button>
+        {viewTransform.scale > 1 && (
+          <Button size="sm" variant="secondary" className="w-full justify-start" onClick={resetViewTransform}>
+            重置缩放
+          </Button>
+        )}
+      </div>
+      <div className="grid gap-1">
+        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">输入</div>
+        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={openSystemKeyboard}>键盘</Button>
+        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={sendLocalClipboard}>发送剪贴板</Button>
+        <Button
+          size="sm"
+          variant={clipboardSync ? 'primary' : 'secondary'}
+          className="w-full justify-start"
+          onClick={() => setClipboardSync(value => !value)}
+        >
+          {clipboardSync ? '剪贴板自动同步' : '剪贴板手动同步'}
+        </Button>
+        <Button
+          size="sm"
+          variant={touchInputMode === 'trackpad' ? 'primary' : 'secondary'}
+          className="w-full justify-start"
+          onClick={toggleTouchInputMode}
+        >
+          {touchInputMode === 'trackpad' ? '触控板模式' : '直接触摸模式'}
+        </Button>
+        {touchInputMode === 'direct' && nativeTouchSupported === false && (
+          <div className="px-1 text-[11px] text-kumo-warning">主机不支持原生触摸注入，已按鼠标模拟</div>
+        )}
+      </div>
+    </div>
+  );
+
   return (
     <div className="flex h-dvh min-h-0 flex-col bg-kumo-recessed text-kumo-default">
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-kumo-line bg-kumo-base px-3 py-2">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-kumo-line bg-kumo-base px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           <DesktopDisplay className="h-5 w-5 text-brand" />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold text-kumo-strong">{serverName || 'Windows 远程桌面'}</div>
-          </div>
+          <div className="truncate text-sm font-semibold text-kumo-strong">{serverName || 'Windows 远程桌面'}</div>
           <Badge variant={state === 'connected' ? 'success' : state === 'error' || state === 'failed' ? 'error' : 'neutral'} appearance="dot">
             {stateLabel(state)}
           </Badge>
         </div>
-        <div className="flex w-full min-w-0 flex-wrap items-center justify-end gap-2 md:w-auto">
-          <span className="hidden text-[11px] text-kumo-subtle md:inline">
+        <div className="flex shrink-0 items-center gap-2">
+          <span className="hidden text-[11px] text-kumo-subtle lg:inline">
             {stats.rtt ? `${stats.rtt} ms · ` : ''}{stats.fps ? `解码 ${stats.fps.toFixed(0)} FPS · ` : ''}
-            {stats.receivedFps ? `接收 ${stats.receivedFps.toFixed(0)} FPS · ` : ''}
-            {stats.droppedFps ? `丢帧 ${stats.droppedFps.toFixed(1)}/s · ` : ''}
             {stats.bitrate ? `${(stats.bitrate / 1_000_000).toFixed(1)} Mbps · ` : ''}
-            {stats.bufferMs ? `缓冲 ${stats.bufferMs.toFixed(0)} ms · ` : ''}
             {stats.loss ? `丢包 ${stats.loss.toFixed(1)}% · ` : ''}
             {stats.local && stats.remote
               ? `${stats.localLabel || stats.local} ↔ ${stats.remoteLabel || stats.remote}`
               : 'ICE 协商中'}
           </span>
-          <Button size="sm" variant={controlEnabled ? 'primary' : 'secondary'} onClick={() => setControlEnabled(value => !value)}>
-            {controlEnabled ? (controlAcknowledged ? '控制通道正常' : '控制已开启') : '仅观看'}
-          </Button>
-          <Button size="sm" variant="secondary" onClick={openSystemKeyboard}>键盘</Button>
-          <Button size="sm" variant="secondary" onClick={sendLocalClipboard}>剪贴板</Button>
-          <Button
-            size="sm"
-            variant={clipboardSync ? 'primary' : 'secondary'}
-            onClick={() => setClipboardSync(value => !value)}
-          >
-            {clipboardSync ? '自动' : '手动'}
-          </Button>
-          <Button
-            size="sm"
-            variant="secondary"
-            onClick={toggleTouchInputMode}
-          >
-            {touchInputMode === 'trackpad' ? '触控板' : '直接触摸'}
-          </Button>
-          {touchInputMode === 'direct' && nativeTouchSupported === false && (
-            <span className="text-[11px] text-kumo-warning">
-              主机不支持原生触摸注入，已按鼠标模拟
-            </span>
-          )}
-          <Button size="sm" variant="secondary" onClick={toggleFillMode}>
-            {fillMode === 'cover' ? '填满' : '适应'}
-          </Button>
-          <Select
-            alignItemWithTrigger
-            size="sm"
-            aria-label="画质档位"
-            value={qualityPreset}
-            onValueChange={applyQualityPreset}
-            className="w-auto min-w-0 px-3 py-1.5"
-            items={DESKTOP_QUALITY_PRESETS.map(preset => ({
-              value: preset.id,
-              label: `画质·${preset.label}`,
-            }))}
-          />
-          <Select
-            alignItemWithTrigger
-            size="sm"
-            aria-label="帧率档位"
-            value={String(fpsLimit)}
-            onValueChange={value => applyFpsLimit(Number(value))}
-            className="w-auto min-w-0 px-3 py-1.5"
-            items={DESKTOP_FPS_OPTIONS.map(option => ({
-              value: String(option.id),
-              label: option.label,
-            }))}
-          />
-          {viewTransform.scale > 1 && <Button size="sm" variant="secondary" onClick={resetViewTransform}>重置缩放</Button>}
-          <Button size="sm" shape="square" variant="secondary" icon={<RefreshCw className="h-4 w-4" />} aria-label="重新连接" onClick={manualReconnect} />
-          <Button size="sm" shape="square" variant="secondary" icon={<Maximize2 className="h-4 w-4" />} aria-label="全屏" onClick={toggleFullscreen} />
+          <Popover>
+            <Popover.Trigger
+              render={(
+                <Button
+                  size="sm"
+                  shape="square"
+                  variant="secondary"
+                  icon={<Menu className="h-4 w-4" />}
+                  title="控制中心"
+                  aria-label="控制中心"
+                />
+              )}
+            />
+            <Popover.Content side="bottom" align="end" className="w-64 p-2" onClick={event => event.stopPropagation()}>
+              <Popover.Title className="mb-2 text-xs font-semibold text-kumo-strong">控制中心</Popover.Title>
+              {renderControlCenter()}
+            </Popover.Content>
+          </Popover>
+          <Button size="sm" shape="square" variant="secondary" icon={<Maximize2 className="h-4 w-4" />} aria-label={isFullscreen ? '退出全屏' : '全屏'} onClick={toggleFullscreen} />
           <Button size="sm" shape="square" variant="secondary" icon={<X className="h-4 w-4" />} aria-label="关闭" onClick={closeDesktop} />
         </div>
       </header>
@@ -1476,93 +1511,10 @@ export default function RemoteDesktopPage() {
             <div className="flex flex-col items-center gap-3 text-center text-kumo-inverse/70">
               <DesktopDisplay className="h-12 w-12" />
               <div className="text-sm">{stateLabel(state)}</div>
-              <div className="max-w-lg text-xs text-kumo-inverse/45">正在交换公网候选地址并尝试 UDP 打洞。严格直连模式不会使用 fly.io 转发桌面数据。</div>
+              <div className="max-w-lg text-xs text-kumo-inverse/45">正在交换公网候选地址并尝试 UDP 打洞。严格直连模式下桌面数据不经任何中转。</div>
             </div>
           )}
         </div>
-        {isFullscreen && (
-          <div className="absolute left-3 right-3 top-3 z-30 flex justify-end">
-            {!fullscreenToolbarOpen ? (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<Menu className="h-4 w-4" />}
-                aria-label="展开全屏控制栏"
-                aria-expanded="false"
-                onClick={() => setFullscreenToolbarOpen(true)}
-              >
-                控制
-              </Button>
-            ) : (
-              <div
-                role="toolbar"
-                aria-label="全屏远程桌面控制栏"
-                className="flex max-w-full flex-wrap items-center justify-end gap-2 rounded-md border border-kumo-line bg-kumo-base/95 p-2"
-              >
-                <Badge variant={state === 'connected' ? 'success' : state === 'error' || state === 'failed' ? 'error' : 'neutral'} appearance="dot">
-                  {stateLabel(state)}
-                </Badge>
-                <span className="text-[11px] text-kumo-subtle">
-                  {stats.rtt ? `${stats.rtt} ms · ` : ''}{stats.fps ? `${stats.fps.toFixed(0)} FPS` : '等待视频'}
-                  {stats.bufferMs ? ` · 缓冲 ${stats.bufferMs.toFixed(0)} ms` : ''}
-                </span>
-                <Button size="sm" variant={controlEnabled ? 'primary' : 'secondary'} onClick={() => setControlEnabled(value => !value)}>
-                  {controlEnabled ? '控制开启' : '仅观看'}
-                </Button>
-                <Button size="sm" variant="secondary" onClick={openSystemKeyboard}>键盘</Button>
-                <Button size="sm" variant="secondary" onClick={sendLocalClipboard}>剪贴板</Button>
-                <Button
-                  size="sm"
-                  variant={clipboardSync ? 'primary' : 'secondary'}
-                  onClick={() => setClipboardSync(value => !value)}
-                >
-                  {clipboardSync ? '自动' : '手动'}
-                </Button>
-                <Button size="sm" variant="secondary" onClick={toggleTouchInputMode}>
-                  {touchInputMode === 'trackpad' ? '触控板' : '直接触摸'}
-                </Button>
-                <Button size="sm" variant="secondary" onClick={toggleFillMode}>
-                  {fillMode === 'cover' ? '填满' : '适应'}
-                </Button>
-                <Select
-                  alignItemWithTrigger
-                  size="sm"
-                  aria-label="画质档位"
-                  value={qualityPreset}
-                  onValueChange={applyQualityPreset}
-                  className="w-auto min-w-0 px-3 py-1.5"
-                  items={DESKTOP_QUALITY_PRESETS.map(preset => ({
-                    value: preset.id,
-                    label: `画质·${preset.label}`,
-                  }))}
-                />
-                <Select
-                  alignItemWithTrigger
-                  size="sm"
-                  aria-label="帧率档位"
-                  value={String(fpsLimit)}
-                  onValueChange={value => applyFpsLimit(Number(value))}
-                  className="w-auto min-w-0 px-3 py-1.5"
-                  items={DESKTOP_FPS_OPTIONS.map(option => ({
-                    value: String(option.id),
-                    label: option.label,
-                  }))}
-                />
-                {viewTransform.scale > 1 && <Button size="sm" variant="secondary" onClick={resetViewTransform}>重置缩放</Button>}
-                <Button size="sm" shape="square" variant="secondary" icon={<RefreshCw className="h-4 w-4" />} aria-label="重新连接" onClick={manualReconnect} />
-                <Button size="sm" shape="square" variant="secondary" icon={<Maximize2 className="h-4 w-4" />} aria-label="退出全屏" onClick={toggleFullscreen} />
-                <Button
-                  size="sm"
-                  shape="square"
-                  variant="secondary"
-                  icon={<ChevronUp className="h-4 w-4" />}
-                  aria-label="收起全屏控制栏"
-                  onClick={() => setFullscreenToolbarOpen(false)}
-                />
-              </div>
-            )}
-          </div>
-        )}
         {error && (
           <div className="absolute bottom-4 left-1/2 max-w-2xl -translate-x-1/2 rounded-md border border-kumo-danger/40 bg-kumo-danger/90 px-4 py-2 text-sm font-semibold text-kumo-inverse">
             {error}
