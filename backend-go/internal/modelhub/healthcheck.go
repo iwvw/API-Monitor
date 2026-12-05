@@ -661,7 +661,7 @@ func (s *Service) verifyAPIKeyRaw(ctx context.Context, u, key string, ep auxEndp
 		// 非 data 结构时逐字段收集含 id 的数组元素，据此统计模型数量。
 		var grouped []string
 		pricing := PricingMap{}
-		if count := collectGroupedModels(parsed, &grouped, &pricing); count > 0 {
+		if count := collectGroupedModels(parsed, &grouped, &pricing, nil); count > 0 {
 			return true, count, nil
 		}
 	}
@@ -715,7 +715,7 @@ func (s *Service) verifyVertexKey(ctx context.Context, u, key string, ep auxEndp
 // recommended/free/clinePass 分区）：顶层为若干数组键值对，元素是含 id 的对象。
 // 返回收集到的模型数量；未识别出任何模型时返回 0 且不修改调用方数据。
 // 定价解析成功则写入 pricing（为 nil 时跳过）。
-func collectGroupedModels(parsed map[string]interface{}, models *[]string, pricing *PricingMap) int {
+func collectGroupedModels(parsed map[string]interface{}, models *[]string, pricing *PricingMap, metadata *ModelMetadataMap) int {
 	collected := 0
 	seen := map[string]bool{}
 	for _, v := range parsed {
@@ -737,6 +737,11 @@ func collectGroupedModels(parsed map[string]interface{}, models *[]string, prici
 			if p, ok := parsePricingFromItem(itemMap); ok && pricing != nil {
 				(*pricing)[id] = p
 			}
+			if metadata != nil {
+				if md := extractModelMetadata(itemMap); len(md) > 0 {
+					(*metadata)[id] = md
+				}
+			}
 			collected++
 		}
 	}
@@ -755,19 +760,20 @@ func modelListURL(baseURL, modelsURL string) string {
 // listModelsRaw 拉取上游模型列表（GET /models）。endpointID 用于把 429 限流
 // 累计到对应端点的代理池状态（见 verifyAPIKeyRaw）。定价信息被丢弃，仅返回模型名。
 func (s *Service) listModelsRaw(ctx context.Context, u, key string, ep auxEndpoint, modelsURL, upstreamType string, headers ...[]HeaderItem) ([]string, error) {
-	models, _, err := s.listModelsWithPricing(ctx, u, key, ep, modelsURL, upstreamType, headers...)
+	models, _, _, err := s.listModelsWithPricing(ctx, u, key, ep, modelsURL, upstreamType, headers...)
 	return models, err
 }
 
-// listModelsWithPricing 拉取上游模型列表（GET /models 或 Gemini 的 /v1beta/models）
-// 并解析每个模型的定价。返回模型 id 列表与按 id 索引的定价表；无法解析出定价的
-// 模型不出现在定价表中。Gemini 上游定价暂不解析（无 OpenAI 风格定价字段）。
-func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep auxEndpoint, modelsURL, upstreamType string, headers ...[]HeaderItem) ([]string, PricingMap, error) {
+// listModelsWithPricing 拉取上游模型列表（GET /models 或 Gemini 的 /v1beta/models），
+// 解析每个模型的定价与展示元数据。返回模型 id 列表、按 id 索引的定价表、按 id 索引的
+// 展示元数据表（context_length / max_output_tokens / supported_parameters / thinking 等）。
+// 无法解析出定价的模型不出现在定价表中；Gemini 上游暂不解析定价与元数据。
+func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep auxEndpoint, modelsURL, upstreamType string, headers ...[]HeaderItem) ([]string, PricingMap, ModelMetadataMap, error) {
 	vertex := normalizeUpstreamType(upstreamType) == upstreamTypeVertex
 	if vertex {
 		// Vertex AI 不提供模型列表端点（请求 404），模型需手动添加：
 		// 返回空列表，不发起请求。
-		return nil, PricingMap{}, nil
+		return nil, PricingMap{}, nil, nil
 	}
 	gemini := normalizeUpstreamType(upstreamType) == upstreamTypeGemini
 	var reqURL string
@@ -778,7 +784,7 @@ func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep a
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", reqURL, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if gemini {
 		req.Header.Set("X-Goog-Api-Key", key)
@@ -791,12 +797,12 @@ func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep a
 
 	client, selectedProxy, clientErr := s.auxClientForEndpoint(ctx, ep)
 	if clientErr != nil {
-		return nil, nil, clientErr
+		return nil, nil, nil, clientErr
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer resp.Body.Close()
 
@@ -804,60 +810,63 @@ func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep a
 		if isRateLimitResponse(resp, nil) && selectedProxy != "" {
 			s.markProxy429(ep.id, selectedProxy, retryAfterFromHeader(resp))
 		}
-		return nil, nil, fmt.Errorf("list models failed: HTTP %d", resp.StatusCode)
+		return nil, nil, nil, fmt.Errorf("list models failed: HTTP %d", resp.StatusCode)
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	if gemini {
 		models := geminiModelsList(bodyBytes)
-		return models, PricingMap{}, nil
+		return models, PricingMap{}, nil, nil
 	}
 
 	models := []string{}
 	pricing := PricingMap{}
+	metadata := ModelMetadataMap{}
+	consume := func(id string, itemMap map[string]interface{}) {
+		if id == "" {
+			return
+		}
+		models = append(models, id)
+		if p, ok := parsePricingFromItem(itemMap); ok {
+			pricing[id] = p
+		}
+		if md := extractModelMetadata(itemMap); len(md) > 0 {
+			metadata[id] = md
+		}
+	}
 	var parsed map[string]interface{}
 	if err := json.Unmarshal(bodyBytes, &parsed); err == nil {
 		// OpenAI structure
 		if dataArr, ok := parsed["data"].([]interface{}); ok {
 			for _, item := range dataArr {
 				if itemMap, ok := item.(map[string]interface{}); ok {
-					if id, ok := itemMap["id"].(string); ok && id != "" {
-						models = append(models, id)
-						if p, ok := parsePricingFromItem(itemMap); ok {
-							pricing[id] = p
-						}
-					}
+					id, _ := itemMap["id"].(string)
+					consume(id, itemMap)
 				}
 			}
-			return models, pricing, nil
+			return models, pricing, metadata, nil
 		}
 		// Custom models key
 		if modelsArr, ok := parsed["models"].([]interface{}); ok {
 			for _, item := range modelsArr {
 				if itemMap, ok := item.(map[string]interface{}); ok {
-					if id, ok := itemMap["id"].(string); ok && id != "" {
-						models = append(models, id)
-						if p, ok := parsePricingFromItem(itemMap); ok {
-							pricing[id] = p
-						}
-					} else if name, ok := itemMap["name"].(string); ok && name != "" {
-						models = append(models, name)
-						if p, ok := parsePricingFromItem(itemMap); ok {
-							pricing[name] = p
-						}
+					id, _ := itemMap["id"].(string)
+					if id == "" {
+						id, _ = itemMap["name"].(string)
 					}
+					consume(id, itemMap)
 				}
 			}
-			return models, pricing, nil
+			return models, pricing, metadata, nil
 		}
 		// 分类分组结构（如 Cline recommended-models 的 recommended/free/clinePass 分区）：
 		// 非 data/models 结构时逐字段收集含 id 的数组元素。
-		if collectGroupedModels(parsed, &models, &pricing) > 0 {
-			return models, pricing, nil
+		if collectGroupedModels(parsed, &models, &pricing, &metadata) > 0 {
+			return models, pricing, metadata, nil
 		}
 	}
 
@@ -865,18 +874,39 @@ func (s *Service) listModelsWithPricing(ctx context.Context, u, key string, ep a
 	if err := json.Unmarshal(bodyBytes, &parsedArr); err == nil {
 		for _, item := range parsedArr {
 			if itemMap, ok := item.(map[string]interface{}); ok {
-				if id, ok := itemMap["id"].(string); ok && id != "" {
-					models = append(models, id)
-					if p, ok := parsePricingFromItem(itemMap); ok {
-						pricing[id] = p
-					}
-				}
+				id, _ := itemMap["id"].(string)
+				consume(id, itemMap)
 			}
 		}
-		return models, pricing, nil
+		return models, pricing, metadata, nil
 	}
 
-	return nil, nil, fmt.Errorf("unexpected models structure")
+	return nil, nil, nil, fmt.Errorf("unexpected models structure")
+}
+
+// metadataKeys 是从上游 /models 条目透传的展示字段白名单。
+// 只保留通用、对客户端有用的能力字段，避免把上游整条大对象原样存库。
+var metadataKeys = []string{
+	"context_length", "context_window", "contextLength",
+	"inputTokenLimit", "outputTokenLimit",
+	"max_output_tokens", "max_completion_tokens", "max_tokens",
+	"supported_parameters", "supportedParameters",
+	"thinking", "reasoning", "reasoning_effort",
+	"supports_thinking", "supports_reasoning", "supportsThinking", "supportsReasoning",
+	"capabilities",
+	"input_modalities", "output_modalities", "modalities",
+	"display_name", "description", "owned_by",
+}
+
+// extractModelMetadata 从上游 /models 单条条目里挑出白名单展示字段（无命中返回空 map）。
+func extractModelMetadata(item map[string]interface{}) map[string]interface{} {
+	out := map[string]interface{}{}
+	for _, k := range metadataKeys {
+		if v, ok := item[k]; ok && v != nil {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 func healthCheckFastFailStatus(statusCode int) bool {

@@ -56,9 +56,10 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	}
 	var modelsList []string
 	var pricing PricingMap
+	var metadata ModelMetadataMap
 	var listErr error
 	for _, key := range apiKeys {
-		modelsList, pricing, listErr = s.listModelsWithPricing(modelsCtx, baseURL, key, ep, modelsURL, upstreamType, requestHeaders)
+		modelsList, pricing, metadata, listErr = s.listModelsWithPricing(modelsCtx, baseURL, key, ep, modelsURL, upstreamType, requestHeaders)
 		if listErr == nil {
 			break
 		}
@@ -73,8 +74,8 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	if upstreamType == upstreamTypeVertex {
 		// Vertex AI 不提供模型列表端点，models 全部来自手动添加：刷新时
 		// 保留现有列表（不覆盖），仅更新 last_checked。
-		var modelsRaw, pricingRaw sql.NullString
-		_ = db.QueryRowContext(ctx, "SELECT models, pricing FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &pricingRaw)
+		var modelsRaw, pricingRaw, metadataRaw sql.NullString
+		_ = db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &pricingRaw, &metadataRaw)
 		existing := []string{}
 		if modelsRaw.Valid && modelsRaw.String != "" {
 			_ = json.Unmarshal([]byte(modelsRaw.String), &existing)
@@ -83,12 +84,17 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		if pricingRaw.Valid && pricingRaw.String != "" {
 			_ = json.Unmarshal([]byte(pricingRaw.String), &existingPricing)
 		}
+		existingMetadata := ModelMetadataMap{}
+		if metadataRaw.Valid && metadataRaw.String != "" {
+			_ = json.Unmarshal([]byte(metadataRaw.String), &existingMetadata)
+		}
 		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET last_checked = ? WHERE id = ?", checkedAt, id)
 		s.invalidateRouteCache()
 		response.JSON(w, http.StatusOK, map[string]interface{}{
-			"success": true,
-			"models":  existing,
-			"pricing": existingPricing,
+			"success":  true,
+			"models":   existing,
+			"pricing":  existingPricing,
+			"metadata": existingMetadata,
 		})
 		return
 	}
@@ -99,8 +105,8 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		// 「新增」并入停用名单，静默批量停用用户已启用的模型。仅更新 last_checked。
 		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET last_checked = ? WHERE id = ?", checkedAt, id)
 		s.invalidateRouteCache()
-		var emptyModelsRaw, emptyPricingRaw, emptyDisabledRaw sql.NullString
-		_ = db.QueryRowContext(ctx, "SELECT models, pricing, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&emptyModelsRaw, &emptyPricingRaw, &emptyDisabledRaw)
+		var emptyModelsRaw, emptyPricingRaw, emptyDisabledRaw, emptyMetadataRaw sql.NullString
+		_ = db.QueryRowContext(ctx, "SELECT models, pricing, disabled_models, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&emptyModelsRaw, &emptyPricingRaw, &emptyDisabledRaw, &emptyMetadataRaw)
 		existing := []string{}
 		if emptyModelsRaw.Valid && strings.TrimSpace(emptyModelsRaw.String) != "" {
 			_ = json.Unmarshal([]byte(emptyModelsRaw.String), &existing)
@@ -113,10 +119,15 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		if emptyDisabledRaw.Valid && strings.TrimSpace(emptyDisabledRaw.String) != "" {
 			_ = json.Unmarshal([]byte(emptyDisabledRaw.String), &curDisabled)
 		}
+		existingMetadata := ModelMetadataMap{}
+		if emptyMetadataRaw.Valid && strings.TrimSpace(emptyMetadataRaw.String) != "" {
+			_ = json.Unmarshal([]byte(emptyMetadataRaw.String), &existingMetadata)
+		}
 		response.JSON(w, http.StatusOK, map[string]interface{}{
 			"success":        true,
 			"models":         existing,
 			"pricing":        existingPricing,
+			"metadata":       existingMetadata,
 			"disabledModels": curDisabled,
 			"emptyUpstream":  true,
 		})
@@ -125,6 +136,7 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 
 	modelsJSON, _ := json.Marshal(modelsList)
 	pricingJSON, _ := json.Marshal(pricing)
+	metadataJSON, _ := json.Marshal(metadata)
 
 	// 新增/刷新模型默认停用：新出现（不在旧 models）的模型并入 disabled_models。
 	// 读取旧状态失败时保守跳过 disabled 覆盖——把全量模型误判为新增会批量
@@ -145,9 +157,9 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		disabledJSON = string(disabledBytes)
 	}
 	if disabledJSON != "" {
-		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, disabled_models = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), disabledJSON, checkedAt, id)
+		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, model_metadata = ?, disabled_models = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), string(metadataJSON), disabledJSON, checkedAt, id)
 	} else {
-		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), checkedAt, id)
+		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, model_metadata = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), string(metadataJSON), checkedAt, id)
 	}
 	s.invalidateRouteCache()
 

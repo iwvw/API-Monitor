@@ -274,6 +274,7 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 			enabled INTEGER DEFAULT 1,
 			models TEXT,
 			model_names TEXT,
+			model_metadata TEXT,
 			created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 			last_used DATETIME,
 			last_checked DATETIME,
@@ -527,6 +528,13 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 	// model_names 是纯展示用的「模型 id → 可读名称」映射（JSON 对象），
 	// 由插件写入；不参与路由（路由只认 models / model_mappings）。
 	if err := ensureSQLiteColumn(ctx, db, "modelhub_endpoints", "model_names", "TEXT"); err != nil {
+		return err
+	}
+	// model_metadata 是纯展示用的「模型 id → 能力元数据」映射（JSON 对象），
+	// 从上游 /models 条目透传（context_length / max_output_tokens /
+	// supported_parameters / thinking 等），用于对外 /v1/models 暴露模型能力；
+	// 不参与路由与计费。
+	if err := ensureSQLiteColumn(ctx, db, "modelhub_endpoints", "model_metadata", "TEXT"); err != nil {
 		return err
 	}
 	if _, err := db.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_modelhub_analytics_gateway_key ON modelhub_gateway_analytics(gateway_key_id, timestamp)`); err != nil {
@@ -824,13 +832,17 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 		// 已获取的模型（对齐 verifyEndpoint/refreshAllModels 的失败保留语义）。
 		modelsList := []string{}
 		pricing := PricingMap{}
-		var currentModelsRaw, currentPricingRaw sql.NullString
-		if err := db.QueryRowContext(ctx, "SELECT models, pricing FROM modelhub_endpoints WHERE id = ?", id).Scan(&currentModelsRaw, &currentPricingRaw); err == nil {
+		metadata := ModelMetadataMap{}
+		var currentModelsRaw, currentPricingRaw, currentMetadataRaw sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&currentModelsRaw, &currentPricingRaw, &currentMetadataRaw); err == nil {
 			if currentModelsRaw.Valid && currentModelsRaw.String != "" {
 				_ = json.Unmarshal([]byte(currentModelsRaw.String), &modelsList)
 			}
 			if currentPricingRaw.Valid && currentPricingRaw.String != "" {
 				_ = json.Unmarshal([]byte(currentPricingRaw.String), &pricing)
+			}
+			if currentMetadataRaw.Valid && currentMetadataRaw.String != "" {
+				_ = json.Unmarshal([]byte(currentMetadataRaw.String), &metadata)
 			}
 		}
 
@@ -870,13 +882,14 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 			vOk, _, err := s.verifyAPIKeyRaw(verifyCtx, targetBaseURL, targetAPIKey, verifyRoute, targetModelsURL, upstreamType, verifyHeaders)
 			if err == nil && vOk {
 				status = "valid"
-				mList, mPrice, mErr := s.listModelsWithPricing(verifyCtx, targetBaseURL, targetAPIKey, verifyRoute, targetModelsURL, upstreamType, verifyHeaders)
+				mList, mPrice, mMeta, mErr := s.listModelsWithPricing(verifyCtx, targetBaseURL, targetAPIKey, verifyRoute, targetModelsURL, upstreamType, verifyHeaders)
 				if mErr == nil {
 					// Vertex AI 不提供模型列表端点，models 全部来自手动添加：
 					// 保存触发重验证时不覆盖手动模型（拉取结果为空列表）。
 					if upstreamType != upstreamTypeVertex {
 						modelsList = mList
 						pricing = mPrice
+						metadata = mMeta
 					}
 				}
 			} else {
@@ -887,6 +900,7 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 
 		modelsJSON, _ := json.Marshal(modelsList)
 		pricingJSON, _ := json.Marshal(pricing)
+		metadataJSON, _ := json.Marshal(metadata)
 		encryptedKey, err := secure.SecureEncrypt(targetAPIKey)
 		if err != nil {
 			response.JSON(w, http.StatusInternalServerError, map[string]string{"error": "数据加密失败"})
@@ -896,9 +910,9 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints
-			SET name = ?, base_url = ?, models_url = ?, api_key = ?, api_keys = ?, headers = ?, proxy_pool = ?, proxy_batches = ?, auto_switch = ?, proxy_enabled = ?, force_proxy = ?, rate_limit_retry_enabled = ?, rate_limit_retry_wait_seconds = ?, protocol = ?, status = ?, models = ?, pricing = ?, last_checked = ?, proxy_pool_id = ?, key_retry_rounds = ?, upstream_type = ?, key_strategy = ?, key_cooldown_seconds = ?
+			SET name = ?, base_url = ?, models_url = ?, api_key = ?, api_keys = ?, headers = ?, proxy_pool = ?, proxy_batches = ?, auto_switch = ?, proxy_enabled = ?, force_proxy = ?, rate_limit_retry_enabled = ?, rate_limit_retry_wait_seconds = ?, protocol = ?, status = ?, models = ?, pricing = ?, model_metadata = ?, last_checked = ?, proxy_pool_id = ?, key_retry_rounds = ?, upstream_type = ?, key_strategy = ?, key_cooldown_seconds = ?
 			WHERE id = ?`,
-			targetName, targetBaseURL, targetModelsURL, encryptedKey, string(apiKeysJSON), string(headersJSON), string(proxyJSON), string(batchesJSON), autoSwitchInt, proxyEnabledInt, forceProxyInt, rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, string(modelsJSON), string(pricingJSON), lastChecked, proxyPoolID, targetKeyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds, id)
+			targetName, targetBaseURL, targetModelsURL, encryptedKey, string(apiKeysJSON), string(headersJSON), string(proxyJSON), string(batchesJSON), autoSwitchInt, proxyEnabledInt, forceProxyInt, rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, string(modelsJSON), string(pricingJSON), string(metadataJSON), lastChecked, proxyPoolID, targetKeyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds, id)
 		if err != nil {
 			response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return

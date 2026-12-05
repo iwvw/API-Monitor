@@ -293,6 +293,7 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	modelsList := []string{}
 	pricing := PricingMap{}
+	metadata := ModelMetadataMap{}
 	var verification map[string]interface{}
 
 	if !req.SkipVerify && req.APIKey != "" {
@@ -305,10 +306,11 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 				"valid":       true,
 				"modelsCount": count,
 			}
-			mList, mPrice, mErr := s.listModelsWithPricing(verifyCtx, normalizedURL, req.APIKey, route, req.ModelsURL, upstreamType, cleanHeaders(req.Headers))
+			mList, mPrice, mMeta, mErr := s.listModelsWithPricing(verifyCtx, normalizedURL, req.APIKey, route, req.ModelsURL, upstreamType, cleanHeaders(req.Headers))
 			if mErr == nil {
 				modelsList = mList
 				pricing = mPrice
+				metadata = mMeta
 			}
 		} else {
 			status = "invalid"
@@ -326,6 +328,7 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 
 	modelsJSON, _ := json.Marshal(modelsList)
 	pricingJSON, _ := json.Marshal(pricing)
+	metadataJSON, _ := json.Marshal(metadata)
 	createdAt := time.Now().Format(time.RFC3339)
 	var lastCheckedVal interface{} = nil
 	if !req.SkipVerify {
@@ -345,9 +348,9 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyPoolID := strings.TrimSpace(req.ProxyPoolID)
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO modelhub_endpoints (id, name, base_url, models_url, api_key, api_keys, headers, disabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, created_at, last_checked, sort_order, proxy_pool_id, key_retry_rounds, upstream_type, key_strategy, key_cooldown_seconds)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, req.Name, normalizedURL, strings.TrimSpace(req.ModelsURL), encryptedKey, encryptedAPIKeys, string(headersJSON), "[]", string(proxyJSON), string(batchesJSON), autoSwitchInt, boolToInt(req.ProxyEnabled), boolToInt(req.ForceProxy), rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, 1, string(modelsJSON), string(pricingJSON), createdAt, lastCheckedVal, time.Now().UnixMilli(), proxyPoolID, keyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds)
+		INSERT INTO modelhub_endpoints (id, name, base_url, models_url, api_key, api_keys, headers, disabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, model_metadata, created_at, last_checked, sort_order, proxy_pool_id, key_retry_rounds, upstream_type, key_strategy, key_cooldown_seconds)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, req.Name, normalizedURL, strings.TrimSpace(req.ModelsURL), encryptedKey, encryptedAPIKeys, string(headersJSON), "[]", string(proxyJSON), string(batchesJSON), autoSwitchInt, boolToInt(req.ProxyEnabled), boolToInt(req.ForceProxy), rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, 1, string(modelsJSON), string(pricingJSON), string(metadataJSON), createdAt, lastCheckedVal, time.Now().UnixMilli(), proxyPoolID, keyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return

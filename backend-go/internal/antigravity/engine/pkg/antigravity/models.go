@@ -35,12 +35,12 @@ var antigravityModelLimits = map[string]modelLimit{
 		ThinkingMin:         1024,
 		ThinkingMax:         64000,
 	},
-	"claude-opus-5-5-high": {
+	"claude-opus-5-5": {
 		MaxCompletionTokens: 128000,
 		ThinkingMin:         1024,
 		ThinkingMax:         64000,
 	},
-	"claude-sonnet-5-5-high": {
+	"claude-sonnet-5-5": {
 		MaxCompletionTokens: 128000,
 		ThinkingMin:         1024,
 		ThinkingMax:         64000,
@@ -80,6 +80,27 @@ var antigravityModelLimits = map[string]modelLimit{
 		ThinkingMin:         1,
 		ThinkingMax:         65535,
 		ThinkingLevels:      []string{"low", "medium", "high"},
+		SupportsWebSearch:   true,
+	},
+	"gemini-4-carbon": {
+		MaxCompletionTokens: 262144,
+		ThinkingMin:         1,
+		ThinkingMax:         65535,
+		ThinkingLevels:      []string{"low", "medium", "high"},
+		SupportsWebSearch:   true,
+	},
+	"gemini-4-hydrogen": {
+		MaxCompletionTokens: 262144,
+		ThinkingMin:         1,
+		ThinkingMax:         65535,
+		ThinkingLevels:      []string{"low", "medium", "high", "xhigh"},
+		SupportsWebSearch:   true,
+	},
+	"gemini-4-neon": {
+		MaxCompletionTokens: 262144,
+		ThinkingMin:         1,
+		ThinkingMax:         65535,
+		ThinkingLevels:      []string{"low", "medium", "high", "xhigh"},
 		SupportsWebSearch:   true,
 	},
 	"gemini-3.8-flash": {
@@ -352,6 +373,85 @@ var staticDisplayNames = func() map[string]string {
 	add(ossModels)
 	return names
 }()
+
+// ModelThinkingMeta 是对外暴露的模型思考能力描述，便于其他 Agent 或客户端
+// （如生成 opencode variants、配置推理档位）直接消费，不用再硬编码模型家族规则。
+type ModelThinkingMeta struct {
+	// Supported 表示该模型是否支持思考/推理。
+	Supported bool `json:"supported"`
+	// Mode 为 "levels"（离散档位）或 "budget"（token 预算）；不支持思考时为空。
+	Mode string `json:"mode,omitempty"`
+	// Efforts 是允许的思考强度档位（升序，如 ["low","medium","high","xhigh"]）。
+	Efforts []string `json:"efforts,omitempty"`
+	// DefaultEffort 是未指定档位时的默认档位（有档位时通常为 "high" 或 "medium"）。
+	DefaultEffort string `json:"defaultEffort,omitempty"`
+	// CanDisable 表示是否允许通过 reasoning_effort="none" / thinking.type="disabled" 关闭思考。
+	CanDisable bool `json:"canDisable,omitempty"`
+	// BudgetMin / BudgetMax 是 budget 模式下允许的 token 区间（0 表示未限制或非 budget 模式）。
+	BudgetMin int `json:"budgetMin,omitempty"`
+	BudgetMax int `json:"budgetMax,omitempty"`
+}
+
+// DescribeModelThinking 综合「折叠变体档位 + 静态额度/能力表 + 上游 ModelInfo」
+// 给出某模型对外的思考元数据。variantLevels 来自 ThinkingVariantLevels（可为 nil）。
+func DescribeModelThinking(modelID string, mi ModelInfo, variantLevels []string) *ModelThinkingMeta {
+	// 1) 折叠底座：明确有多个档位变体（如 gemini-4-hydrogen → low/medium/high/xhigh）。
+	if len(variantLevels) > 0 {
+		// variantLevels 从高到低，对外升序展示更符合配置习惯。
+		asc := make([]string, len(variantLevels))
+		for i, l := range variantLevels {
+			asc[len(variantLevels)-1-i] = l
+		}
+		def := defaultVariantSuffix(variantLevels)
+		return &ModelThinkingMeta{
+			Supported:     true,
+			Mode:          "levels",
+			Efforts:       asc,
+			DefaultEffort: def,
+			CanDisable:    false,
+		}
+	}
+
+	limit, hasLimit := LookupModelLimit(modelID)
+	// 2) 非折叠但支持 thinkingLevel 的模型（如 gemini-3-flash、gemini-3.5-flash-lite）。
+	if hasLimit && len(limit.ThinkingLevels) > 0 {
+		efforts := append([]string(nil), limit.ThinkingLevels...)
+		return &ModelThinkingMeta{
+			Supported:     true,
+			Mode:          "levels",
+			Efforts:       efforts,
+			DefaultEffort: "medium",
+			CanDisable:    true,
+		}
+	}
+
+	// 3) budget 模式模型（如 claude-*-4-6、gemini-2.5-flash）。
+	if hasLimit && limit.ThinkingMax > 0 {
+		return &ModelThinkingMeta{
+			Supported:     true,
+			Mode:          "budget",
+			Efforts:       []string{"low", "medium", "high"},
+			DefaultEffort: "medium",
+			CanDisable:    true,
+			BudgetMin:     limit.ThinkingMin,
+			BudgetMax:     limit.ThinkingMax,
+		}
+	}
+
+	// 4) 未在静态表登记的新模型：若上游明确声明 supportsThinking=true，保守按 budget
+	//    能力暴露（request_transformer 会接受 low/medium/high 与 none）。
+	if mi.SupportsThinking != nil && *mi.SupportsThinking {
+		return &ModelThinkingMeta{
+			Supported:     true,
+			Mode:          "budget",
+			Efforts:       []string{"low", "medium", "high"},
+			DefaultEffort: "medium",
+			CanDisable:    true,
+		}
+	}
+
+	return nil
+}
 
 // StaticDisplayName 返回静态目录登记的展示名，未登记返回空串。
 //

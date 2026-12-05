@@ -59,6 +59,7 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 	status := "invalid"
 	modelsList := []string{}
 	pricing := PricingMap{}
+	metadata := ModelMetadataMap{}
 	var errMsg string
 
 	listOK := false
@@ -67,10 +68,11 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 
 	if vOk {
 		status = "valid"
-		mList, mPrice, mErr := s.listModelsWithPricing(verifyCtx, baseURL, workingKey, ep, modelsURL, upstreamType, headers)
+		mList, mPrice, mMeta, mErr := s.listModelsWithPricing(verifyCtx, baseURL, workingKey, ep, modelsURL, upstreamType, headers)
 		if mErr == nil {
 			modelsList = mList
 			pricing = mPrice
+			metadata = mMeta
 			listOK = true
 		}
 	} else if vErr != nil {
@@ -85,6 +87,7 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 	// 并入停用名单，静默批量停用用户已启用的模型。
 	modelsJSON := "[]"
 	pricingJSON := "{}"
+	metadataJSON := "{}"
 	if status == "valid" && listOK && len(modelsList) > 0 {
 		if len(modelsList) > 0 {
 			modelsJSONBytes, _ := json.Marshal(modelsList)
@@ -94,15 +97,22 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 			pricingBytes, _ := json.Marshal(pricing)
 			pricingJSON = string(pricingBytes)
 		}
+		if len(metadata) > 0 {
+			metadataBytes, _ := json.Marshal(metadata)
+			metadataJSON = string(metadataBytes)
+		}
 	} else {
-		// 验证/拉取失败：保留库中旧模型与旧定价（瞬态故障不清空已获取列表）。
-		var existingRaw, existingPricingRaw sql.NullString
-		if err := db.QueryRowContext(ctx, "SELECT models, pricing FROM modelhub_endpoints WHERE id = ?", id).Scan(&existingRaw, &existingPricingRaw); err == nil {
+		// 验证/拉取失败：保留库中旧模型、旧定价与旧元数据（瞬态故障不清空已获取列表）。
+		var existingRaw, existingPricingRaw, existingMetadataRaw sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&existingRaw, &existingPricingRaw, &existingMetadataRaw); err == nil {
 			if existingRaw.Valid && existingRaw.String != "" {
 				modelsJSON = existingRaw.String
 			}
 			if existingPricingRaw.Valid && existingPricingRaw.String != "" {
 				pricingJSON = existingPricingRaw.String
+			}
+			if existingMetadataRaw.Valid && existingMetadataRaw.String != "" {
+				metadataJSON = existingMetadataRaw.String
 			}
 		}
 	}
@@ -110,14 +120,17 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 	// Vertex AI 不提供模型列表端点，models 全部来自手动添加：刷新/验证时
 	// 保留现有列表（不覆盖为拉取结果），仅更新状态与 last_checked。
 	if upstreamType == upstreamTypeVertex {
-		var existingRaw, pricingRaw sql.NullString
-		if err := db.QueryRowContext(ctx, "SELECT models, pricing FROM modelhub_endpoints WHERE id = ?", id).Scan(&existingRaw, &pricingRaw); err == nil && existingRaw.Valid && existingRaw.String != "" {
+		var existingRaw, pricingRaw, metadataRaw sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&existingRaw, &pricingRaw, &metadataRaw); err == nil && existingRaw.Valid && existingRaw.String != "" {
 			modelsJSON = existingRaw.String
 			modelsList = []string{}
 			_ = json.Unmarshal([]byte(existingRaw.String), &modelsList)
 		}
 		if pricingRaw.Valid && pricingRaw.String != "" {
 			pricingJSON = pricingRaw.String
+		}
+		if metadataRaw.Valid && metadataRaw.String != "" {
+			metadataJSON = metadataRaw.String
 		}
 	}
 
@@ -146,15 +159,15 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 	if writeDisabled {
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints
-			SET status = ?, models = ?, pricing = ?, disabled_models = ?, last_checked = ?
+			SET status = ?, models = ?, pricing = ?, model_metadata = ?, disabled_models = ?, last_checked = ?
 			WHERE id = ?`,
-			status, modelsJSON, pricingJSON, disabledJSON, checkedAt, id)
+			status, modelsJSON, pricingJSON, metadataJSON, disabledJSON, checkedAt, id)
 	} else {
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints
-			SET status = ?, models = ?, pricing = ?, last_checked = ?
+			SET status = ?, models = ?, pricing = ?, model_metadata = ?, last_checked = ?
 			WHERE id = ?`,
-			status, modelsJSON, pricingJSON, checkedAt, id)
+			status, modelsJSON, pricingJSON, metadataJSON, checkedAt, id)
 	}
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})

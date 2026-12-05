@@ -625,15 +625,25 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		if static := engineag.StaticDisplayName(n); static != "" {
 			displayName = static
 		}
-		out = append(out, map[string]interface{}{
+		thinkingMeta := engineag.DescribeModelThinking(n, mi, s.variantLevelsFor(n))
+		supportsThinking := mi.SupportsThinking
+		if thinkingMeta != nil && thinkingMeta.Supported && supportsThinking == nil {
+			yes := true
+			supportsThinking = &yes
+		}
+		item := map[string]interface{}{
 			"id":               n,
 			"alias":            s.aliasForUpstream(n),
 			"displayName":      displayName,
 			"maxTokens":        mi.MaxTokens,
 			"maxOutputTokens":  mi.MaxOutputTokens,
-			"supportsThinking": mi.SupportsThinking,
+			"supportsThinking": supportsThinking,
 			"enabled":          !disabled[n],
-		})
+		}
+		if thinkingMeta != nil {
+			item["thinking"] = thinkingMeta
+		}
+		out = append(out, item)
 	}
 	response.JSON(w, http.StatusOK, map[string]interface{}{"success": true, "models": out})
 }

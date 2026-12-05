@@ -54,6 +54,27 @@ const fmtTokenLimit = n => {
   return `${Math.round(v / 1024)}K`;
 };
 
+// formatThinkingMeta 生成 Antigravity 模型思考列展示：有档位显示档位数+悬浮详情，无档位回退到开关或「—」。
+const formatThinkingMeta = m => {
+  const t = m?.thinking;
+  if (t?.supported) {
+    const efforts = Array.isArray(t.efforts) ? t.efforts : [];
+    if (efforts.length > 0) {
+      const def = t.defaultEffort ? `（默认 ${t.defaultEffort}）` : '';
+      const mode = t.mode === 'levels' ? '档位模式' : '预算模式';
+      const disable = t.canDisable ? '可关闭' : '不可关闭';
+      return {
+        label: efforts.join(' / '),
+        title: `${mode} · ${efforts.join(' / ')}${def} · ${disable}`,
+      };
+    }
+    return { label: '支持', title: t.canDisable ? '可关闭思考' : '思考启用' };
+  }
+  return m?.supportsThinking
+    ? { label: '支持', title: '支持思考' }
+    : { label: '—', title: '该模型不支持思考' };
+};
+
 // 配额标签中文化：上游返回的英文标签映射为中文，未命中时原样返回。
 const QUOTA_LABEL_ZH = {
   // creditType
@@ -1033,11 +1054,14 @@ export function AntigravityPlugin() {
                         {fmtTokenLimit(m.maxOutputTokens)}
                       </Table.Cell>
                       <Table.Cell className="!px-2 !py-1.5 text-center">
-                        {m.supportsThinking ? (
-                          <Badge variant="info" className="text-xs">支持</Badge>
-                        ) : (
-                          <span className="text-kumo-subtle">—</span>
-                        )}
+                        {(() => {
+                          const tm = formatThinkingMeta(m);
+                          return tm.label === '—' ? (
+                            <span className="text-kumo-subtle" title={tm.title}>—</span>
+                          ) : (
+                            <span className="font-mono text-xs text-kumo-strong" title={tm.title}>{tm.label}</span>
+                          );
+                        })()}
                       </Table.Cell>
                     </Table.Row>
                   ))}

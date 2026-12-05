@@ -91,19 +91,42 @@ func (s *Service) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			outID = alias
 		}
 		outID = s.prefixModel(outID)
-		displayName := models[id].DisplayName
+		mi := models[id]
+		displayName := mi.DisplayName
 		if static := engineag.StaticDisplayName(id); static != "" {
 			displayName = static
 		}
-		data = append(data, map[string]interface{}{
+		entry := map[string]interface{}{
 			"id":          outID,
 			"object":      "model",
 			"created":     0,
 			"owned_by":    "antigravity",
 			"displayName": displayName,
-		})
+		}
+		if mi.MaxTokens != nil && *mi.MaxTokens > 0 {
+			entry["context_length"] = *mi.MaxTokens
+		}
+		if maxOut := effectiveMaxOutputTokens(id, mi); maxOut > 0 {
+			entry["max_output_tokens"] = maxOut
+		}
+		if thinking := engineag.DescribeModelThinking(id, mi, s.variantLevelsFor(id)); thinking != nil {
+			entry["thinking"] = thinking
+			entry["supported_parameters"] = []string{"reasoning", "include_reasoning"}
+		}
+		data = append(data, entry)
 	}
 	response.JSON(w, http.StatusOK, map[string]interface{}{"object": "list", "data": data})
+}
+
+// effectiveMaxOutputTokens 取单模型对外声明的最大输出 token（静态额度表优先，缺失取上游值）。
+func effectiveMaxOutputTokens(modelID string, mi engineag.ModelInfo) int {
+	if limit, ok := engineag.LookupModelLimit(modelID); ok && limit.MaxCompletionTokens > 0 {
+		return limit.MaxCompletionTokens
+	}
+	if mi.MaxOutputTokens != nil && *mi.MaxOutputTokens > 0 {
+		return *mi.MaxOutputTokens
+	}
+	return 0
 }
 
 // openAIChatRequest 是 OpenAI chat.completions 请求的精简结构。

@@ -85,6 +85,7 @@ func (s *Service) refreshAllModels(ctx context.Context) (results []map[string]in
 			status := "invalid"
 			modelsList := []string{}
 			pricing := PricingMap{}
+			metadata := ModelMetadataMap{}
 			var errStr string
 
 			listOK := false
@@ -99,10 +100,11 @@ func (s *Service) refreshAllModels(ctx context.Context) (results []map[string]in
 			workingKey, vOk, err := s.firstVerifiedKey(ctx, it.url, it.keys, ep, it.modelsURL, it.upstreamType, it.headers)
 			if vOk {
 				status = "valid"
-				mList, mPrice, mErr := s.listModelsWithPricing(ctx, it.url, workingKey, ep, it.modelsURL, it.upstreamType, it.headers)
+				mList, mPrice, mMeta, mErr := s.listModelsWithPricing(ctx, it.url, workingKey, ep, it.modelsURL, it.upstreamType, it.headers)
 				if mErr == nil {
 					modelsList = mList
 					pricing = mPrice
+					metadata = mMeta
 					listOK = true
 				}
 			} else if err != nil {
@@ -115,6 +117,7 @@ func (s *Service) refreshAllModels(ctx context.Context) (results []map[string]in
 			// 把端点模型清空成「暂无模型数据，可刷新端点获取」。
 			modelsJSON := "[]"
 			pricingJSON := "{}"
+			metadataJSON := "{}"
 			if status == "valid" && listOK && len(modelsList) > 0 {
 				if len(modelsList) > 0 {
 					modelsJSONBytes, _ := json.Marshal(modelsList)
@@ -124,16 +127,23 @@ func (s *Service) refreshAllModels(ctx context.Context) (results []map[string]in
 					pricingBytes, _ := json.Marshal(pricing)
 					pricingJSON = string(pricingBytes)
 				}
+				if len(metadata) > 0 {
+					metadataBytes, _ := json.Marshal(metadata)
+					metadataJSON = string(metadataBytes)
+				}
 			} else {
-				// 验证/拉取失败：保留库中旧模型与旧定价（瞬态故障不清空已获取列表）。
+				// 验证/拉取失败：保留库中旧模型、旧定价与旧元数据（瞬态故障不清空已获取列表）。
 				if dbConn, dbErr := s.open(ctx); dbErr == nil {
-					var existingRaw, existingPricingRaw sql.NullString
-					if err := dbConn.QueryRowContext(ctx, "SELECT models, pricing FROM modelhub_endpoints WHERE id = ?", it.id).Scan(&existingRaw, &existingPricingRaw); err == nil {
+					var existingRaw, existingPricingRaw, existingMetadataRaw sql.NullString
+					if err := dbConn.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", it.id).Scan(&existingRaw, &existingPricingRaw, &existingMetadataRaw); err == nil {
 						if existingRaw.Valid && existingRaw.String != "" {
 							modelsJSON = existingRaw.String
 						}
 						if existingPricingRaw.Valid && existingPricingRaw.String != "" {
 							pricingJSON = existingPricingRaw.String
+						}
+						if existingMetadataRaw.Valid && existingMetadataRaw.String != "" {
+							metadataJSON = existingMetadataRaw.String
 						}
 					}
 					dbConn.Close()
@@ -187,22 +197,22 @@ func (s *Service) refreshAllModels(ctx context.Context) (results []map[string]in
 						disabledJSON, _ := json.Marshal(disabledList)
 						_, _ = dbConn.ExecContext(ctx, `
 							UPDATE modelhub_endpoints
-							SET status = ?, models = ?, pricing = ?, disabled_models = ?, last_checked = ?
+							SET status = ?, models = ?, pricing = ?, model_metadata = ?, disabled_models = ?, last_checked = ?
 							WHERE id = ?`,
-							status, modelsJSON, pricingJSON, string(disabledJSON), checkedAt, it.id)
+							status, modelsJSON, pricingJSON, metadataJSON, string(disabledJSON), checkedAt, it.id)
 					} else {
 						_, _ = dbConn.ExecContext(ctx, `
 							UPDATE modelhub_endpoints
-							SET status = ?, models = ?, pricing = ?, last_checked = ?
+							SET status = ?, models = ?, pricing = ?, model_metadata = ?, last_checked = ?
 							WHERE id = ?`,
-							status, modelsJSON, pricingJSON, checkedAt, it.id)
+							status, modelsJSON, pricingJSON, metadataJSON, checkedAt, it.id)
 					}
 				} else {
 					_, _ = dbConn.ExecContext(ctx, `
 						UPDATE modelhub_endpoints
-						SET status = ?, models = ?, pricing = ?, last_checked = ?
+						SET status = ?, models = ?, pricing = ?, model_metadata = ?, last_checked = ?
 						WHERE id = ?`,
-						status, modelsJSON, pricingJSON, checkedAt, it.id)
+						status, modelsJSON, pricingJSON, metadataJSON, checkedAt, it.id)
 				}
 			}
 

@@ -250,3 +250,37 @@ func TestStaticDisplayName(t *testing.T) {
 		}
 	}
 }
+
+// TestDescribeModelThinking 覆盖对外思考元数据的推导：
+// 折叠变体底座 / 静态 thinkingLevel 模型 / budget 模型 / 上游布尔回退。
+func TestDescribeModelThinking(t *testing.T) {
+	// 折叠底座：来自 ThinkingVariantLevels（从高到低）。
+	got := engineag.DescribeModelThinking("gemini-4-hydrogen", engineag.ModelInfo{}, []string{"xhigh", "high", "medium", "low"})
+	if got == nil || got.Mode != "levels" || got.DefaultEffort != "high" {
+		t.Fatalf("hydrogen meta = %+v", got)
+	}
+	if strings.Join(got.Efforts, ",") != "low,medium,high,xhigh" {
+		t.Errorf("hydrogen efforts = %v, want 升序 low..xhigh", got.Efforts)
+	}
+
+	// 静态 thinkingLevel 模型。
+	if g := engineag.DescribeModelThinking("gemini-3-flash", engineag.ModelInfo{}, nil); g == nil || g.Mode != "levels" || !g.CanDisable {
+		t.Errorf("gemini-3-flash meta = %+v", g)
+	}
+
+	// budget 模型（Claude）。
+	if g := engineag.DescribeModelThinking("claude-sonnet-4-6", engineag.ModelInfo{}, nil); g == nil || g.Mode != "budget" || !g.CanDisable || g.BudgetMax == 0 {
+		t.Errorf("claude meta = %+v", g)
+	}
+
+	// 未登记但上游声明 supportsThinking=true → 保守按 budget 能力暴露。
+	yes := true
+	if g := engineag.DescribeModelThinking("gemini-9-unknown", engineag.ModelInfo{SupportsThinking: &yes}, nil); g == nil || !g.Supported {
+		t.Errorf("unknown supportsThinking meta = %+v", g)
+	}
+
+	// 无任何思考能力 → nil。
+	if g := engineag.DescribeModelThinking("gemini-9-unknown", engineag.ModelInfo{}, nil); g != nil {
+		t.Errorf("no thinking should be nil, got %+v", g)
+	}
+}

@@ -33,7 +33,7 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 	}
 	defer db.Close()
 
-	rows, err := db.QueryContext(ctx, "SELECT name, enabled, status, models, disabled_models, model_mappings FROM modelhub_endpoints WHERE enabled = 1")
+	rows, err := db.QueryContext(ctx, "SELECT name, enabled, status, models, disabled_models, model_mappings, model_metadata FROM modelhub_endpoints WHERE enabled = 1")
 	if err != nil {
 		return nil, err
 	}
@@ -43,8 +43,8 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 	for rows.Next() {
 		var name, status, modelsRaw string
 		var enabledInt int
-		var disabledRaw, mappingsRaw sql.NullString
-		if err := rows.Scan(&name, &enabledInt, &status, &modelsRaw, &disabledRaw, &mappingsRaw); err == nil {
+		var disabledRaw, mappingsRaw, metadataRaw sql.NullString
+		if err := rows.Scan(&name, &enabledInt, &status, &modelsRaw, &disabledRaw, &mappingsRaw, &metadataRaw); err == nil {
 			var models []string
 			if modelsRaw != "" {
 				_ = json.Unmarshal([]byte(modelsRaw), &models)
@@ -56,6 +56,10 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 			mappings := map[string]string{}
 			if mappingsRaw.Valid && mappingsRaw.String != "" {
 				_ = json.Unmarshal([]byte(mappingsRaw.String), &mappings)
+			}
+			metadata := ModelMetadataMap{}
+			if metadataRaw.Valid && metadataRaw.String != "" {
+				_ = json.Unmarshal([]byte(metadataRaw.String), &metadata)
 			}
 			for _, mID := range models {
 				if isModelDisabled(disabled, mID) {
@@ -72,12 +76,19 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 						// 外部统一出口不泄漏内部端点名。
 						owner = "api-monitor-gateway"
 					}
-					modelMap[externalID] = map[string]interface{}{
+					entry := map[string]interface{}{
 						"id":       externalID,
 						"object":   "model",
 						"created":  time.Now().Unix(),
 						"owned_by": owner,
 					}
+					// 透传该模型的能力元数据（context_length / max_output_tokens /
+					// supported_parameters / thinking 等），供外部 Agent/客户端读取。
+					// 同名模型被多个端点提供时保留首个端点写入的元数据。
+					for k, v := range metadata[mID] {
+						entry[k] = v
+					}
+					modelMap[externalID] = entry
 				}
 			}
 		}

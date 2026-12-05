@@ -26,7 +26,7 @@ func TestCollectGroupedModels(t *testing.T) {
 	}
 	models := []string{}
 	pricing := PricingMap{}
-	if n := collectGroupedModels(parsed, &models, &pricing); n != 3 {
+	if n := collectGroupedModels(parsed, &models, &pricing, nil); n != 3 {
 		t.Fatalf("collectGroupedModels count = %d; want 3", n)
 	}
 	if len(models) != 3 {
@@ -46,7 +46,7 @@ func TestListModelsWithPricingGroupedStructure(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	models, pricing, err := s.listModelsWithPricing(context.Background(), mock.URL, "sk-test", auxEndpoint{id: "ep"}, "", "openai")
+	models, pricing, _, err := s.listModelsWithPricing(context.Background(), mock.URL, "sk-test", auxEndpoint{id: "ep"}, "", "openai")
 	if err != nil {
 		t.Fatalf("listModelsWithPricing error: %v", err)
 	}
@@ -150,7 +150,7 @@ func TestListModelsIgnoresInlinePoolWhenProxyDisabled(t *testing.T) {
 	defer mock.Close()
 
 	s := newOpenAIService(t)
-	models, _, err := s.listModelsWithPricing(context.Background(), mock.URL, "sk-test", auxEndpoint{
+	models, _, _, err := s.listModelsWithPricing(context.Background(), mock.URL, "sk-test", auxEndpoint{
 		id:           "ep",
 		pool:         []string{"http://127.0.0.1:1"},
 		proxyEnabled: false,
@@ -172,5 +172,74 @@ func TestVerifyAPIKeyForceProxyWithEmptyPoolFails(t *testing.T) {
 	}, "", "openai")
 	if err == nil || !strings.Contains(err.Error(), "强制走代理") {
 		t.Fatalf("expected force-proxy error, got %v", err)
+	}
+}
+
+// TestListModelsWithPricingExtractsMetadata 验证上游 /v1/models 条目里的能力元数据
+// （context_length / max_output_tokens / supported_parameters / thinking）被透传解析，
+// 供对外 /v1/models 暴露给其他 Agent/客户端。
+func TestListModelsWithPricingExtractsMetadata(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"gemini-4-hydrogen","context_length":1048576,"max_output_tokens":65536,"supported_parameters":["reasoning"],"thinking":{"supported":true,"mode":"levels","efforts":["low","medium","high","xhigh"]},"pricing":{"prompt":"0.1","completion":"0.2"}}]}`))
+	}))
+	defer mock.Close()
+
+	s := newOpenAIService(t)
+	models, pricing, metadata, err := s.listModelsWithPricing(context.Background(), mock.URL, "sk-test", auxEndpoint{id: "ep"}, "", "openai")
+	if err != nil {
+		t.Fatalf("listModelsWithPricing error: %v", err)
+	}
+	if len(models) != 1 || models[0] != "gemini-4-hydrogen" {
+		t.Fatalf("models = %v", models)
+	}
+	if p, ok := pricing["gemini-4-hydrogen"]; !ok || p.Input != 0.1 {
+		t.Fatalf("pricing = %+v", pricing)
+	}
+	md := metadata["gemini-4-hydrogen"]
+	if md == nil {
+		t.Fatal("metadata missing")
+	}
+	if md["context_length"] != float64(1048576) || md["max_output_tokens"] != float64(65536) {
+		t.Errorf("metadata numbers = %+v", md)
+	}
+	if _, ok := md["thinking"]; !ok {
+		t.Errorf("thinking metadata missing: %+v", md)
+	}
+	if _, ok := md["supported_parameters"]; !ok {
+		t.Errorf("supported_parameters metadata missing: %+v", md)
+	}
+}
+
+// TestGetModelsListIncludesMetadata 验证对外 /v1/models 条目会带上落库的模型能力元数据。
+func TestGetModelsListIncludesMetadata(t *testing.T) {
+	s := newOpenAIService(t)
+	ctx := context.Background()
+	db, err := s.open(ctx)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer db.Close()
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO modelhub_endpoints
+		(id, name, base_url, api_key, models, model_metadata, enabled)
+		VALUES ('ep1', 'Ep', 'http://x', 'k', '["gemini-4-hydrogen"]',
+		'{"gemini-4-hydrogen":{"max_output_tokens":65536,"thinking":{"supported":true,"mode":"levels"}}}', 1)`); err != nil {
+		t.Fatalf("insert endpoint: %v", err)
+	}
+
+	list, err := s.GetModelsList(ctx, true)
+	if err != nil {
+		t.Fatalf("GetModelsList: %v", err)
+	}
+	if len(list) != 1 {
+		t.Fatalf("list = %+v", list)
+	}
+	entry := list[0]
+	if entry["max_output_tokens"] != float64(65536) {
+		t.Errorf("max_output_tokens = %v", entry["max_output_tokens"])
+	}
+	if _, ok := entry["thinking"]; !ok {
+		t.Errorf("thinking metadata missing: %+v", entry)
 	}
 }

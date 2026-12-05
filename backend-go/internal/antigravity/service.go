@@ -414,6 +414,14 @@ func (s *Service) resolveThinkingVariant(base, level string) string {
 	return base + "-" + levels[0]
 }
 
+// variantLevelsFor 返回某基础模型名的可选档位（只读）。
+func (s *Service) variantLevelsFor(base string) []string {
+	s.modelVariantMu.RLock()
+	levels := s.modelVariants[strings.ToLower(strings.TrimSpace(base))]
+	s.modelVariantMu.RUnlock()
+	return append([]string(nil), levels...)
+}
+
 // setModelVariants 刷新「基础模型名 → 可选档位」缓存（拉取模型目录时调用）。
 func (s *Service) setModelVariants(variants map[string][]string) {
 	if variants == nil {

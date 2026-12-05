@@ -115,6 +115,11 @@ type ProxyPoolSelector interface {
 	ReportResult(ctx context.Context, poolID, proxy string, ok, ratelimit bool, retryAfter *time.Duration) error
 }
 
+// ModelMetadataMap 按模型 id 索引上游 /models 里除 id/定价外的展示元数据
+// （如 context_length / max_output_tokens / supported_parameters / thinking）。
+// 结构对上游保持透明：网关只负责透传与展示，不解释具体字段。
+type ModelMetadataMap map[string]map[string]interface{}
+
 // Notifier 是 modelhub 网关向外部通知系统上报告警的最小接口。
 // 各模块自行声明同构接口，避免包级循环依赖；由 server 注入实现。
 type Notifier interface {
