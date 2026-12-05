@@ -308,7 +308,7 @@ func (s *Service) getPublicServerStatusItems(ctx context.Context, db *sql.DB, id
 		args = append(args, id)
 	}
 	where := "WHERE id IN (" + strings.Join(holders, ",") + ")"
-	rows, err := db.QueryContext(ctx, `SELECT id, name, host, status, COALESCE(cached_info, '{}'), COALESCE(description, ''), COALESCE(resolved_country, ''), COALESCE(country, ''), traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), COALESCE(response_time, 0), COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), updated_at FROM server_accounts `+where+` ORDER BY order_index ASC, created_at DESC`, args...)
+	rows, err := db.QueryContext(ctx, `SELECT id, name, host, status, COALESCE(cached_info, '{}'), COALESCE(description, ''), COALESCE(resolved_country, ''), COALESCE(country, ''), traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), COALESCE(response_time, 0), COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0), updated_at FROM server_accounts `+where+` ORDER BY order_index ASC, created_at DESC`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -318,8 +318,8 @@ func (s *Service) getPublicServerStatusItems(ctx context.Context, db *sql.DB, id
 	for rows.Next() {
 		var id, name, host, status, cachedInfo, description, location, country, trafficLimitMode, trafficCycleType, updatedAt string
 		var trafficLimit, responseTime int64
-		var trafficCycleBaseline int64
-		if err := rows.Scan(&id, &name, &host, &status, &cachedInfo, &description, &location, &country, &trafficLimit, &trafficLimitMode, &responseTime, &trafficCycleType, &trafficCycleBaseline, &updatedAt); err != nil {
+		var trafficCycleBaseline, trafficCarryRx, trafficCarryTx int64
+		if err := rows.Scan(&id, &name, &host, &status, &cachedInfo, &description, &location, &country, &trafficLimit, &trafficLimitMode, &responseTime, &trafficCycleType, &trafficCycleBaseline, &trafficCarryRx, &trafficCarryTx, &updatedAt); err != nil {
 			return nil, err
 		}
 		cached := map[string]interface{}{}
@@ -349,7 +349,7 @@ func (s *Service) getPublicServerStatusItems(ctx context.Context, db *sql.DB, id
 		if networkTx := getFloatFromMap(network, "tx_total_bytes"); networkTx > 0 {
 			trafficTxBytes = networkTx
 		}
-		trafficUsed := trafficUsedForCycle(trafficUsedBytesForMode(trafficRxBytes, trafficTxBytes, trafficLimitMode), trafficCycleType, trafficCycleBaseline)
+		trafficUsed := trafficUsedForCycle(trafficUsedBytesForMode(trafficRxBytes+float64(trafficCarryRx), trafficTxBytes+float64(trafficCarryTx), trafficLimitMode), trafficCycleType, trafficCycleBaseline)
 		uptimeSeconds := firstFloatValue(cached, "uptime_seconds", "uptime_raw")
 		if uptimeSeconds == 0 {
 			uptimeSeconds = getFloatValue(cached, "uptime")
@@ -412,6 +412,8 @@ func (s *Service) getPublicServerStatusItems(ctx context.Context, db *sql.DB, id
 			item["trafficUsedBytes"] = trafficUsed
 			item["trafficRxBytes"] = trafficRxBytes
 			item["trafficTxBytes"] = trafficTxBytes
+			item["trafficCarryRx"] = trafficCarryRx
+			item["trafficCarryTx"] = trafficCarryTx
 			item["trafficLimitBytes"] = trafficLimit
 			item["trafficLimitMode"] = normalizeTrafficLimitMode(trafficLimitMode)
 		}

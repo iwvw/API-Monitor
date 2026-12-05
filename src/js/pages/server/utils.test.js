@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { SERVER_CARD_ROW_HEIGHT_REM, SERVER_CARD_WIDE_MIN_REM } from './constants.js';
 import { getRootFontSizePx, getServerCardRowHeight } from './utils.js';
-import { getContainerAutoUpdateBadge, getLoadTone, matchContainerAutoUpdateLabel } from './serverHelpers.js';
+import { getContainerAutoUpdateBadge, getLoadTone, getServerCycleParts, getTrafficQuota, matchContainerAutoUpdateLabel } from './serverHelpers.js';
 
 const ROOT_FONT_SIZE = 16;
 const NARROW_ROW_HEIGHT = Math.round(SERVER_CARD_ROW_HEIGHT_REM.narrow * ROOT_FONT_SIZE);
@@ -77,5 +77,59 @@ describe('getLoadTone', () => {
     expect(getLoadTone('-', { Cores: 4 })).toBe('neutral');
     expect(getLoadTone('', {})).toBe('neutral');
     expect(getLoadTone(null, { Cores: 4 })).toBe('neutral');
+  });
+});
+
+describe('getServerCycleParts', () => {
+  it('叠加跨重启进位后不因计数器归零而显示 0', () => {
+    const parts = getServerCycleParts({
+      info: { network: { rx_total_bytes: 200, tx_total_bytes: 100 } },
+      traffic_cycle_baseline_rx: 5000,
+      traffic_cycle_baseline_tx: 3000,
+      traffic_carry_rx: 6000,
+      traffic_carry_tx: 4000,
+    });
+    // rx: (200 + 6000) - 5000 = 1200
+    expect(parts.rx.bytes).toBe(1200);
+    // tx: (100 + 4000) - 3000 = 1100
+    expect(parts.tx.bytes).toBe(1100);
+  });
+
+  it('缺失进位字段时退化为旧口径', () => {
+    const parts = getServerCycleParts({
+      info: { network: { rx_total_bytes: 800, tx_total_bytes: 600 } },
+      traffic_cycle_baseline_rx: 500,
+      traffic_cycle_baseline_tx: 200,
+    });
+    expect(parts.rx.bytes).toBe(300);
+    expect(parts.tx.bytes).toBe(400);
+  });
+});
+
+describe('getTrafficQuota', () => {
+  it('traffic_used_bytes 缺失时回退口径叠加跨重启进位', () => {
+    const quota = getTrafficQuota({
+      info: { network: { rx_total_bytes: 200, tx_total_bytes: 100 } },
+      traffic_carry_rx: 6000,
+      traffic_carry_tx: 4000,
+      traffic_limit_bytes: 100000,
+    });
+    expect(quota.used).toBe(200 + 100 + 6000 + 4000);
+  });
+
+  it('优先使用后端算好的 traffic_used_bytes（已是有效周期用量）', () => {
+    const quota = getTrafficQuota({
+      info: {
+        network: {
+          rx_total_bytes: 200,
+          tx_total_bytes: 100,
+          traffic_used_bytes: 1234,
+          traffic_limit_bytes: 100000,
+        },
+      },
+      traffic_carry_rx: 6000,
+      traffic_carry_tx: 4000,
+    });
+    expect(quota.used).toBe(1234);
   });
 });

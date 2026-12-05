@@ -4418,3 +4418,57 @@ func TestAgentDownloadBaseURLFallbackOrder(t *testing.T) {
 		t.Fatalf("fallback = %q, want %q", got, panel+"/agent")
 	}
 }
+
+// TestSyncTrafficCycleBaselinesAccumulatesCarryAcrossReboot 覆盖主机重启的跨重启累计：
+// 原始网卡计数器归零时把上一代总量并入 carry，基线保持不变，本期用量继续累计。
+func TestSyncTrafficCycleBaselinesAccumulatesCarryAcrossReboot(t *testing.T) {
+	service, db := testService(t)
+	ctx := context.Background()
+
+	if _, err := db.ExecContext(ctx, `INSERT INTO server_accounts (
+		id, name, host, username, auth_type, traffic_cycle_type, cached_info
+	) VALUES (
+		'reboot-server', 'reboot', '127.0.0.1', 'root', 'password', 'calendar_month',
+		'{"net_in_transfer":1000,"net_out_transfer":500}'
+	)`); err != nil {
+		t.Fatalf("insert server: %v", err)
+	}
+
+	var baseline, baselineRx, baselineTx, carryRx, carryTx, lastRawRx, lastRawTx int64
+	read := func() {
+		t.Helper()
+		if err := db.QueryRowContext(ctx, `SELECT COALESCE(traffic_cycle_baseline,0), COALESCE(traffic_cycle_baseline_rx,0), COALESCE(traffic_cycle_baseline_tx,0), COALESCE(traffic_carry_rx,0), COALESCE(traffic_carry_tx,0), COALESCE(traffic_last_raw_rx,0), COALESCE(traffic_last_raw_tx,0) FROM server_accounts WHERE id = 'reboot-server'`).Scan(&baseline, &baselineRx, &baselineTx, &carryRx, &carryTx, &lastRawRx, &lastRawTx); err != nil {
+			t.Fatalf("read row: %v", err)
+		}
+	}
+
+	// 第一次同步：初始化基线为当前有效累计（carry 仍为 0）。
+	service.syncTrafficCycleBaselines(ctx, db)
+	read()
+	if baselineRx != 1000 || baselineTx != 500 || baseline != 1500 {
+		t.Fatalf("initial baselines = total:%d rx:%d tx:%d, want 1500/1000/500", baseline, baselineRx, baselineTx)
+	}
+	if carryRx != 0 || carryTx != 0 || lastRawRx != 1000 || lastRawTx != 500 {
+		t.Fatalf("initial carry/last_raw = %d/%d %d/%d, want 0/0 1000/500", carryRx, carryTx, lastRawRx, lastRawTx)
+	}
+
+	// 模拟主机重启：原始计数器归零后重新累计到 100/50。
+	if _, err := db.ExecContext(ctx, `UPDATE server_accounts SET cached_info = '{"net_in_transfer":100,"net_out_transfer":50}' WHERE id = 'reboot-server'`); err != nil {
+		t.Fatalf("simulate reboot: %v", err)
+	}
+	service.syncTrafficCycleBaselines(ctx, db)
+	read()
+	if carryRx != 1000 || carryTx != 500 {
+		t.Fatalf("carry after reboot = %d/%d, want 1000/500", carryRx, carryTx)
+	}
+	if lastRawRx != 100 || lastRawTx != 50 {
+		t.Fatalf("last_raw after reboot = %d/%d, want 100/50", lastRawRx, lastRawTx)
+	}
+	// 基线不应被回绕改写；有效累计 = carry + 原始 = 1100/550，本期仍为 100/50。
+	if baselineRx != 1000 || baselineTx != 500 {
+		t.Fatalf("baseline must not be rebased on counter reset: %d/%d", baselineRx, baselineTx)
+	}
+	if effectiveRx, effectiveTx := lastRawRx+carryRx, lastRawTx+carryTx; effectiveRx-baselineRx != 100 || effectiveTx-baselineTx != 50 {
+		t.Fatalf("cycle usage = %d/%d, want 100/50", effectiveRx-baselineRx, effectiveTx-baselineTx)
+	}
+}

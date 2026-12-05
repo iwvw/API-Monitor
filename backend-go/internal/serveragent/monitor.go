@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/iwvw/api-monitor/backend-go/internal/applog"
@@ -71,11 +72,27 @@ func (s *Service) getMonitorStatus(w http.ResponseWriter, r *http.Request, db *s
 	})
 }
 
-// syncTrafficCycleBaselines 对启用周期的主机做"基线回滚"：
-// 当当前时刻已越过存储的 cycle_end（或尚未初始化），把基线更新为此刻的累计用量，
-// 并把周期窗口推进到当前窗口。这样"当前周期内用量 = 累计 - 基线"即实现了每月自动归零。
+// counterWrapped 判断某个方向的网卡累计计数器是否发生了回绕。
+//
+// 主机重启后 /proc/net/dev 从 0 重新计数，新一轮的原始值会小于上一轮记录值。
+// 必须同时满足 lastRaw > 0 且 raw > 0：raw == 0 往往意味着 cached_info 尚未
+// 落库（容器刚重启、本轮还没采集），把这种「无数据」当成回绕会把进位凭空放大。
+func counterWrapped(lastRaw, raw int64) bool {
+	return lastRaw > 0 && raw > 0 && raw < lastRaw
+}
+
+// syncTrafficCycleBaselines 维护主机流量周期的基线，并处理网卡计数器跨重启回绕。
+//
+// 两个职责：
+//  1. 周期回滚：越过周期边界时把基线推进到当前「有效累计」，使「本期用量 =
+//     有效累计 - 基线」自动归零（calendar_month / monthly 自动推导）。
+//  2. 跨重启进位：主机重启后网卡累计计数器（/proc/net/dev）从 0 重新计数。
+//     一旦观测到原始计数器回绕，就把上一代计数器的总量并入 carry，
+//     有效累计 = carry + 原始计数器 保持单调递增，本期用量不再归零。
+//
+// 基线一律以「有效累计」为口径。carry 只增不减，因此回绕时基线无需改动。
 func (s *Service) syncTrafficCycleBaselines(ctx context.Context, db *sql.DB) {
-	rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(traffic_cycle_type,'none'), COALESCE(traffic_cycle_day,1), COALESCE(traffic_limit_mode,'total'), COALESCE(traffic_cycle_start,''), COALESCE(traffic_cycle_end,''), COALESCE(traffic_cycle_baseline,0), COALESCE(traffic_cycle_baseline_rx,0), COALESCE(traffic_cycle_baseline_tx,0), COALESCE(cached_info,'{}') FROM server_accounts`)
+	rows, err := db.QueryContext(ctx, `SELECT id, COALESCE(traffic_cycle_type,'none'), COALESCE(traffic_cycle_day,1), COALESCE(traffic_limit_mode,'total'), COALESCE(traffic_cycle_start,''), COALESCE(traffic_cycle_end,''), COALESCE(traffic_cycle_baseline,0), COALESCE(traffic_cycle_baseline_rx,0), COALESCE(traffic_cycle_baseline_tx,0), COALESCE(traffic_carry_rx,0), COALESCE(traffic_carry_tx,0), COALESCE(traffic_last_raw_rx,0), COALESCE(traffic_last_raw_tx,0), COALESCE(cached_info,'{}') FROM server_accounts`)
 	if err != nil {
 		return
 	}
@@ -83,11 +100,12 @@ func (s *Service) syncTrafficCycleBaselines(ctx context.Context, db *sql.DB) {
 		id, cycleType, limitMode, cycleStart, cycleEnd, cached string
 		cycleDay                                               int
 		baseline, baselineRx, baselineTx                       int64
+		carryRx, carryTx, lastRawRx, lastRawTx                 int64
 	}
 	var list []candidate
 	for rows.Next() {
 		var c candidate
-		if err := rows.Scan(&c.id, &c.cycleType, &c.cycleDay, &c.limitMode, &c.cycleStart, &c.cycleEnd, &c.baseline, &c.baselineRx, &c.baselineTx, &c.cached); err == nil {
+		if err := rows.Scan(&c.id, &c.cycleType, &c.cycleDay, &c.limitMode, &c.cycleStart, &c.cycleEnd, &c.baseline, &c.baselineRx, &c.baselineTx, &c.carryRx, &c.carryTx, &c.lastRawRx, &c.lastRawTx, &c.cached); err == nil {
 			list = append(list, c)
 		}
 	}
@@ -106,78 +124,93 @@ func (s *Service) syncTrafficCycleBaselines(ctx context.Context, db *sql.DB) {
 		if err := json.Unmarshal([]byte(c.cached), &metrics); err != nil || len(metrics) == 0 {
 			continue
 		}
-		cumulative := trafficUsedBytesFromMetrics(metrics, c.limitMode)
-		rxCumulative, txCumulative := trafficTotalsFromMetrics(metrics)
+		rawRx, rawTx := trafficTotalsFromMetrics(metrics)
+
+		// 回绕判定必须同时满足 lastRaw > 0 且 raw > 0：raw == 0 往往意味着
+		// cached_info 尚未落库（容器刚重启、本轮还没采集），把这种「无数据」
+		// 当成回绕会把进位凭空放大。只增不减，正常增长不会触碰 carry。
+		carryRx, carryTx := c.carryRx, c.carryTx
+		if counterWrapped(c.lastRawRx, rawRx) {
+			carryRx += c.lastRawRx
+			applog.Warn(ctx, "serveragent", "网卡 rx 计数器回绕，已并入跨重启累计进位",
+				"server_id", c.id, "prev_raw_rx", c.lastRawRx, "now_raw_rx", rawRx, "carry_rx", carryRx)
+		}
+		if counterWrapped(c.lastRawTx, rawTx) {
+			carryTx += c.lastRawTx
+			applog.Warn(ctx, "serveragent", "网卡 tx 计数器回绕，已并入跨重启累计进位",
+				"server_id", c.id, "prev_raw_tx", c.lastRawTx, "now_raw_tx", rawTx, "carry_tx", carryTx)
+		}
+		effRx, effTx := rawRx+carryRx, rawTx+carryTx
+
+		nowStr := time.Now().UTC().Format(time.RFC3339)
+		counterChanged := carryRx != c.carryRx || carryTx != c.carryTx || rawRx != c.lastRawRx || rawTx != c.lastRawTx
+
+		setBaselineRx := false
+		setBaseline := false
+		setWindow := false
+		var newBaseline int64
+		startStr, endStr := "", ""
 
 		// custom 周期由用户手动维护窗口，无法自动推导；仅在分方向基线缺失时
 		// 一次性初始化，使「本期」从配置时刻开始累计。
 		if cycleType == "custom" {
 			if c.baselineRx <= 0 || c.baselineTx <= 0 {
-				_, _ = db.ExecContext(ctx, `UPDATE server_accounts SET traffic_cycle_baseline_rx = ?, traffic_cycle_baseline_tx = ?, updated_at = ? WHERE id = ?`,
-					rxCumulative, txCumulative, time.Now().UTC().Format(time.RFC3339), c.id)
+				setBaselineRx = true
 			}
-			continue
-		}
-
-		start, end, ok := trafficCycleWindow(windowType, c.cycleDay, loc, now)
-		if !ok {
-			continue
-		}
-
-		// 未初始化，或已越过存储的 cycle_end，或存储窗口与当前窗口不一致 → 需要回滚
-		storedStartT, _ := time.Parse(time.RFC3339, c.cycleStart)
-		storedEndT, _ := time.Parse(time.RFC3339, c.cycleEnd)
-		baselineMissing := cycleType != "none" && c.baseline <= 0
-		needRoll := c.cycleStart == "" || c.cycleEnd == "" || baselineMissing ||
-			!storedStartT.Equal(start) || now.After(storedEndT) || !now.Before(storedEndT)
-		nowStr := time.Now().UTC().Format(time.RFC3339)
-		if needRoll {
-			startStr := start.UTC().Format(time.RFC3339)
-			endStr := end.UTC().Format(time.RFC3339)
-			if cycleType == "none" {
-				// 未配置周期的主机仍按自然月展示「本期上下行」，但保留
-				// traffic_cycle_baseline 为 0，使配额进度条维持累计口径。
-				_, _ = db.ExecContext(ctx, `UPDATE server_accounts SET traffic_cycle_baseline_rx = ?, traffic_cycle_baseline_tx = ?, traffic_cycle_start = ?, traffic_cycle_end = ?, updated_at = ? WHERE id = ?`,
-					rxCumulative, txCumulative, startStr, endStr, nowStr, c.id)
-			} else {
-				_, _ = db.ExecContext(ctx, `UPDATE server_accounts SET traffic_cycle_baseline = ?, traffic_cycle_baseline_rx = ?, traffic_cycle_baseline_tx = ?, traffic_cycle_start = ?, traffic_cycle_end = ?, updated_at = ? WHERE id = ?`,
-					cumulative, rxCumulative, txCumulative, startStr, endStr, nowStr, c.id)
+		} else if start, end, ok := trafficCycleWindow(windowType, c.cycleDay, loc, now); ok {
+			// 未初始化，或已越过存储的 cycle_end，或存储窗口与当前窗口不一致 → 需要回滚
+			storedStartT, _ := time.Parse(time.RFC3339, c.cycleStart)
+			storedEndT, _ := time.Parse(time.RFC3339, c.cycleEnd)
+			baselineMissing := cycleType != "none" && c.baseline <= 0
+			needRoll := c.cycleStart == "" || c.cycleEnd == "" || baselineMissing ||
+				!storedStartT.Equal(start) || !now.Before(storedEndT)
+			if needRoll {
+				startStr = start.UTC().Format(time.RFC3339)
+				endStr = end.UTC().Format(time.RFC3339)
+				setWindow = true
+				setBaselineRx = true
+				if cycleType != "none" {
+					// 未配置周期的主机仍按自然月展示「本期上下行」，但保留
+					// traffic_cycle_baseline 为 0，使配额进度条维持累计口径。
+					setBaseline = true
+					newBaseline = trafficUsedBytesForMode(float64(effRx), float64(effTx), c.limitMode)
+				}
+			} else if c.baselineRx <= 0 || c.baselineTx <= 0 {
+				// 窗口无需回滚，但分方向基线缺失（旧库升级）→ 只补基线。
+				setBaselineRx = true
 			}
+		}
+
+		if !counterChanged && !setBaselineRx && !setBaseline && !setWindow {
 			continue
 		}
 
-		// 窗口无需回滚，但分方向基线缺失（旧库升级）→ 只补基线，不动总量基线与窗口。
-		if c.baselineRx <= 0 || c.baselineTx <= 0 {
-			_, _ = db.ExecContext(ctx, `UPDATE server_accounts SET traffic_cycle_baseline_rx = ?, traffic_cycle_baseline_tx = ?, updated_at = ? WHERE id = ?`,
-				rxCumulative, txCumulative, nowStr, c.id)
-			continue
+		sets := []string{
+			"traffic_carry_rx = ?", "traffic_carry_tx = ?",
+			"traffic_last_raw_rx = ?", "traffic_last_raw_tx = ?",
 		}
-
-		// 网卡累计计数器回绕：主机重启后 /proc/net/dev 从 0 重新计数，
-		// 而基线仍是重启前的累计值，导致「本期 = 累计 - 基线」恒为负被钳成 0，
-		// 面板上该主机流量会永久显示 0。此时把基线同步下调到当前累计值，
-		// 让本期用量从重启时刻重新累积（重启前的量已无法从计数器还原）。
-		rebaseRx, rebaseTx := rebaseIfCounterReset(c.baselineRx, rxCumulative), rebaseIfCounterReset(c.baselineTx, txCumulative)
-		if rebaseRx || rebaseTx {
-			_, _ = db.ExecContext(ctx, `UPDATE server_accounts SET traffic_cycle_baseline_rx = ?, traffic_cycle_baseline_tx = ?, updated_at = ? WHERE id = ?`,
-				rxCumulative, txCumulative, nowStr, c.id)
-			applog.Warn(ctx, "serveragent", "网卡计数器回绕，已重置流量基线",
-				"server_id", c.id, "baseline_rx", c.baselineRx, "now_rx", rxCumulative,
-				"baseline_tx", c.baselineTx, "now_tx", txCumulative)
+		args := []interface{}{carryRx, carryTx, rawRx, rawTx}
+		if setBaselineRx {
+			sets = append(sets, "traffic_cycle_baseline_rx = ?", "traffic_cycle_baseline_tx = ?")
+			args = append(args, effRx, effTx)
 		}
+		if setBaseline {
+			sets = append(sets, "traffic_cycle_baseline = ?")
+			args = append(args, newBaseline)
+		}
+		if setWindow {
+			sets = append(sets, "traffic_cycle_start = ?", "traffic_cycle_end = ?")
+			args = append(args, startStr, endStr)
+		}
+		// 只有在周期窗口/基线这类「语义状态」变化时才推进 updated_at；
+		// 计数器每轮都在增长，若也更新 updated_at 会让它失去「最后配置时间」的含义。
+		if setBaselineRx || setBaseline || setWindow {
+			sets = append(sets, "updated_at = ?")
+			args = append(args, nowStr)
+		}
+		args = append(args, c.id)
+		_, _ = db.ExecContext(ctx, "UPDATE server_accounts SET "+strings.Join(sets, ", ")+" WHERE id = ?", args...)
 	}
-}
-
-// rebaseIfCounterReset 判断某个方向的累计计数器是否发生了回绕
-// （重启后从 0 重新计数，当前值小于已记录的基线）。
-//
-// 必须同时满足 baseline > 0 且 current > 0：current == 0 往往意味着
-// cached_info 尚未落库（容器刚重启、本轮还没采集），把这种「无数据」当成回绕
-// 会把一条有效基线直接清零，反而让该主机短暂显示成「本期用掉全部累计流量」。
-//
-// 只降不升：正常情况下累计值单调递增，不该触碰基线；这里仅在下调场景返回 true。
-func rebaseIfCounterReset(baseline, current int64) bool {
-	return baseline > 0 && current > 0 && current < baseline
 }
 
 func (s *Service) runPeriodicCollection(ctx context.Context, db *sql.DB) int {

@@ -30,6 +30,7 @@ func (s *Service) buildAccountResponse(
 	trafficCycleStart, trafficCycleEnd sql.NullString,
 	trafficCycleBaseline int64,
 	trafficCycleBaselineRx, trafficCycleBaselineTx int64,
+	trafficCarryRx, trafficCarryTx int64,
 	remoteDesktopNatIPs, remoteDesktopNatType sql.NullString,
 ) map[string]interface{} {
 	conn, agentOnline := s.registry.Get(id)
@@ -87,6 +88,8 @@ func (s *Service) buildAccountResponse(
 		"traffic_cycle_end":         nullStringVal(trafficCycleEnd),
 		"traffic_cycle_baseline_rx": trafficCycleBaselineRx,
 		"traffic_cycle_baseline_tx": trafficCycleBaselineTx,
+		"traffic_carry_rx":          trafficCarryRx,
+		"traffic_carry_tx":          trafficCarryTx,
 		"order_index":               orderIndex,
 		"created_at":                createdAt,
 		"updated_at":                updatedAt,
@@ -130,7 +133,7 @@ func (s *Service) buildAccountResponse(
 	}
 	if hasMetricsPayload {
 		info := s.buildInfoField(cachedMetrics)
-		enrichTrafficQuota(info, cachedMetrics, trafficLimitBytes, trafficLimitMode, trafficAlertEnabled, trafficAlertPercent, trafficCycleType.String, trafficCycleBaseline)
+		enrichTrafficQuota(info, cachedMetrics, trafficLimitBytes, trafficLimitMode, trafficAlertEnabled, trafficAlertPercent, trafficCycleType.String, trafficCycleBaseline, trafficCarryRx, trafficCarryTx)
 		res["info"] = info
 		resolvedCountryText := ""
 		if resolvedCountry.Valid {

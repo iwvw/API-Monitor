@@ -16,7 +16,7 @@ import (
 )
 
 func (s *Service) listAccounts(w http.ResponseWriter, r *http.Request, db *sql.DB) {
-	rows, err := db.QueryContext(r.Context(), "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts ORDER BY order_index ASC, created_at DESC")
+	rows, err := db.QueryContext(r.Context(), "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts ORDER BY order_index ASC, created_at DESC")
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, err.Error())
 		return
@@ -195,7 +195,7 @@ func (s *Service) refreshAccountLocationFromAgent(ctx context.Context, db *sql.D
 }
 
 func (s *Service) getAccount(w http.ResponseWriter, r *http.Request, db *sql.DB, id string) {
-	rows, err := db.QueryContext(r.Context(), "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts WHERE id = ?", id)
+	rows, err := db.QueryContext(r.Context(), "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts WHERE id = ?", id)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, err.Error())
 		return
@@ -430,12 +430,12 @@ func (s *Service) testTrafficAlert(w http.ResponseWriter, r *http.Request, db *s
 	var trafficAlertPercent float64
 	var cachedInfo sql.NullString
 	var trafficCycleType string
-	var trafficCycleBaseline int64
+	var trafficCycleBaseline, trafficCarryRx, trafficCarryTx int64
 	err := db.QueryRowContext(r.Context(), `
-		SELECT name, host, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_percent, cached_info, COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0)
+		SELECT name, host, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_percent, cached_info, COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0)
 		FROM server_accounts
 		WHERE id = ?`, id).
-		Scan(&serverName, &serverHost, &trafficLimitBytes, &trafficLimitMode, &trafficAlertPercent, &cachedInfo, &trafficCycleType, &trafficCycleBaseline)
+		Scan(&serverName, &serverHost, &trafficLimitBytes, &trafficLimitMode, &trafficAlertPercent, &cachedInfo, &trafficCycleType, &trafficCycleBaseline, &trafficCarryRx, &trafficCarryTx)
 	if err == sql.ErrNoRows {
 		response.Error(w, http.StatusNotFound, "服务器不存在")
 		return
@@ -459,7 +459,7 @@ func (s *Service) testTrafficAlert(w http.ResponseWriter, r *http.Request, db *s
 	if cachedInfo.Valid && cachedInfo.String != "" {
 		var cached map[string]interface{}
 		if err := json.Unmarshal([]byte(cachedInfo.String), &cached); err == nil {
-			trafficUsedBytes = trafficUsedForCycle(trafficUsedBytesFromMetrics(cached, trafficLimitMode), trafficCycleType, trafficCycleBaseline)
+			trafficUsedBytes = trafficUsedForCycle(trafficUsedBytesFromMetricsWithCarry(cached, trafficLimitMode, trafficCarryRx, trafficCarryTx), trafficCycleType, trafficCycleBaseline)
 		}
 	}
 	if trafficLimitBytes <= 0 {
@@ -1163,10 +1163,11 @@ func (s *Service) scanAccount(row *sql.Rows) (map[string]interface{}, error) {
 	var trafficCycleType, trafficCycleStart, trafficCycleEnd sql.NullString
 	var trafficCycleDay int
 	var trafficCycleBaseline, trafficCycleBaselineRx, trafficCycleBaselineTx int64
+	var trafficCarryRx, trafficCarryTx int64
 	var remoteDesktopNatIPs, remoteDesktopNatType sql.NullString
 	var tagsStr string
 
-	err := row.Scan(&id, &name, &host, &port, &username, &authType, &password, &privateKey, &passphrase, &status, &monitorMode, &lastCheckTime, &lastCheckStatus, &responseTime, &cachedInfo, &tagsStr, &description, &country, &resolvedCountry, &startsAt, &expiresAt, &orderIndex, &createdAt, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &trafficCycleType, &trafficCycleDay, &trafficCycleStart, &trafficCycleEnd, &trafficCycleBaseline, &trafficCycleBaselineRx, &trafficCycleBaselineTx, &updatedAt, &remoteDesktopNatIPs, &remoteDesktopNatType)
+	err := row.Scan(&id, &name, &host, &port, &username, &authType, &password, &privateKey, &passphrase, &status, &monitorMode, &lastCheckTime, &lastCheckStatus, &responseTime, &cachedInfo, &tagsStr, &description, &country, &resolvedCountry, &startsAt, &expiresAt, &orderIndex, &createdAt, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &trafficCycleType, &trafficCycleDay, &trafficCycleStart, &trafficCycleEnd, &trafficCycleBaseline, &trafficCycleBaselineRx, &trafficCycleBaselineTx, &trafficCarryRx, &trafficCarryTx, &updatedAt, &remoteDesktopNatIPs, &remoteDesktopNatType)
 	if err != nil {
 		return nil, err
 	}
@@ -1180,6 +1181,7 @@ func (s *Service) scanAccount(row *sql.Rows) (map[string]interface{}, error) {
 		trafficLimitBytes, trafficLimitMode, trafficAlertEnabled != 0, trafficAlertPercent,
 		trafficCycleType, trafficCycleDay, trafficCycleStart, trafficCycleEnd, trafficCycleBaseline,
 		trafficCycleBaselineRx, trafficCycleBaselineTx,
+		trafficCarryRx, trafficCarryTx,
 		remoteDesktopNatIPs, remoteDesktopNatType,
 	), nil
 }
@@ -1197,11 +1199,12 @@ func (s *Service) queryAccountByID(ctx context.Context, db *sql.DB, id string) (
 	var trafficCycleType, trafficCycleStart, trafficCycleEnd sql.NullString
 	var trafficCycleDay int
 	var trafficCycleBaseline, trafficCycleBaselineRx, trafficCycleBaselineTx int64
+	var trafficCarryRx, trafficCarryTx int64
 	var remoteDesktopNatIPs, remoteDesktopNatType sql.NullString
 	var tagsStr string
 
-	err := db.QueryRowContext(ctx, "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts WHERE id = ?", id).
-		Scan(&id, &name, &host, &port, &username, &authType, &password, &privateKey, &passphrase, &status, &monitorMode, &lastCheckTime, &lastCheckStatus, &responseTime, &cachedInfo, &tagsStr, &description, &country, &resolvedCountry, &startsAt, &expiresAt, &orderIndex, &createdAt, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &trafficCycleType, &trafficCycleDay, &trafficCycleStart, &trafficCycleEnd, &trafficCycleBaseline, &trafficCycleBaselineRx, &trafficCycleBaselineTx, &updatedAt, &remoteDesktopNatIPs, &remoteDesktopNatType)
+	err := db.QueryRowContext(ctx, "SELECT id, name, host, port, username, auth_type, password, private_key, passphrase, status, monitor_mode, last_check_time, last_check_status, response_time, cached_info, tags, description, country, resolved_country, starts_at, expires_at, order_index, created_at, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, traffic_cycle_type, traffic_cycle_day, traffic_cycle_start, traffic_cycle_end, traffic_cycle_baseline, COALESCE(traffic_cycle_baseline_rx, 0), COALESCE(traffic_cycle_baseline_tx, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0), updated_at, remote_desktop_nat_ips, remote_desktop_nat_type FROM server_accounts WHERE id = ?", id).
+		Scan(&id, &name, &host, &port, &username, &authType, &password, &privateKey, &passphrase, &status, &monitorMode, &lastCheckTime, &lastCheckStatus, &responseTime, &cachedInfo, &tagsStr, &description, &country, &resolvedCountry, &startsAt, &expiresAt, &orderIndex, &createdAt, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &trafficCycleType, &trafficCycleDay, &trafficCycleStart, &trafficCycleEnd, &trafficCycleBaseline, &trafficCycleBaselineRx, &trafficCycleBaselineTx, &trafficCarryRx, &trafficCarryTx, &updatedAt, &remoteDesktopNatIPs, &remoteDesktopNatType)
 	if err != nil {
 		return nil, err
 	}
@@ -1215,6 +1218,7 @@ func (s *Service) queryAccountByID(ctx context.Context, db *sql.DB, id string) (
 		trafficLimitBytes, trafficLimitMode, trafficAlertEnabled != 0, trafficAlertPercent,
 		trafficCycleType, trafficCycleDay, trafficCycleStart, trafficCycleEnd, trafficCycleBaseline,
 		trafficCycleBaselineRx, trafficCycleBaselineTx,
+		trafficCarryRx, trafficCarryTx,
 		remoteDesktopNatIPs, remoteDesktopNatType,
 	), nil
 }

@@ -202,20 +202,18 @@ func trafficUsedBytesForMode(rxTotal, txTotal float64, mode string) int64 {
 	return int64(used)
 }
 
-func trafficUsedBytesFromMetrics(metrics map[string]interface{}, mode string) int64 {
-	if metrics == nil {
-		return 0
-	}
-	network := mapValue(metrics["network"])
-	rxTotal := firstFloatValue(metrics, "net_in_transfer", "net_rx_total", "rx_total_bytes")
-	txTotal := firstFloatValue(metrics, "net_out_transfer", "net_tx_total", "tx_total_bytes")
-	if networkRx := getFloatFromMap(network, "rx_total_bytes"); networkRx > 0 {
-		rxTotal = networkRx
-	}
-	if networkTx := getFloatFromMap(network, "tx_total_bytes"); networkTx > 0 {
-		txTotal = networkTx
-	}
-	return trafficUsedBytesForMode(rxTotal, txTotal, mode)
+// effectiveTrafficTotals 在原始网卡累计计数器上叠加跨重启累计进位（carry），
+// 得到「有效累计」：即使主机重启导致原始计数器归零，有效累计仍单调递增。
+func effectiveTrafficTotals(carryRx, carryTx int64, metrics map[string]interface{}) (int64, int64) {
+	rx, tx := trafficTotalsFromMetrics(metrics)
+	return rx + carryRx, tx + carryTx
+}
+
+// trafficUsedBytesFromMetricsWithCarry 先叠加跨重启进位得到有效累计，
+// 再按 limit_mode 取用量。
+func trafficUsedBytesFromMetricsWithCarry(metrics map[string]interface{}, mode string, carryRx, carryTx int64) int64 {
+	rx, tx := effectiveTrafficTotals(carryRx, carryTx, metrics)
+	return trafficUsedBytesForMode(float64(rx), float64(tx), mode)
 }
 
 // trafficTotalsFromMetrics 提取网卡累计接收/发送字节（不区分 limit_mode），
@@ -330,7 +328,7 @@ func trafficUsedForCycle(usedBytes int64, cycleType string, baseline int64) int6
 	return usedBytes - baseline
 }
 
-func enrichTrafficQuota(info map[string]interface{}, metrics map[string]interface{}, limitBytes int64, limitMode string, alertEnabled bool, alertPercent float64, cycleType string, cycleBaseline int64) {
+func enrichTrafficQuota(info map[string]interface{}, metrics map[string]interface{}, limitBytes int64, limitMode string, alertEnabled bool, alertPercent float64, cycleType string, cycleBaseline, carryRx, carryTx int64) {
 	if info == nil || limitBytes <= 0 {
 		return
 	}
@@ -348,6 +346,9 @@ func enrichTrafficQuota(info map[string]interface{}, metrics map[string]interfac
 	if txTotal == 0 {
 		txTotal = getFloatValue(metrics, "net_out_transfer")
 	}
+	// 有效累计 = 原始累计 + 跨重启进位，保证主机重启后配额进度不倒退。
+	rxTotal += float64(carryRx)
+	txTotal += float64(carryTx)
 	rawUsed := trafficUsedBytesForMode(rxTotal, txTotal, limitMode)
 	usedBytes := trafficUsedForCycle(rawUsed, cycleType, cycleBaseline)
 	percent := 0.0

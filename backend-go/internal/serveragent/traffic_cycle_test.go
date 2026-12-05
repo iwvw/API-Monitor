@@ -124,29 +124,48 @@ func TestTrafficTotalsFromMetricsReadsBothDirections(t *testing.T) {
 	}
 }
 
-// TestRebaseIfCounterReset 覆盖网卡计数器回绕的判定。
+// TestCounterWrapped 覆盖网卡计数器回绕的判定。
 //
-// 主机重启后 /proc/net/dev 从 0 重新计数，累计值会小于已记录的基线。
-// 只在这个「只降」的方向上返回 true，正常增长不能触发基线重置。
-func TestRebaseIfCounterReset(t *testing.T) {
+// 主机重启后 /proc/net/dev 从 0 重新计数，新一轮原始值会小于上一轮记录值。
+// 只在这个「只降」的方向上返回 true，正常增长不能触发进位。
+func TestCounterWrapped(t *testing.T) {
 	cases := []struct {
-		name     string
-		baseline int64
-		current  int64
-		want     bool
+		name    string
+		lastRaw int64
+		raw     int64
+		want    bool
 	}{
-		{"正常增长不重置", 100, 200, false},
-		{"持平不重置", 100, 100, false},
-		{"回绕需重置", 100, 50, true},
-		{"当前为 0（常见于未采集）不重置", 100, 0, false},
-		{"基线为 0 不重置", 0, 50, false},
+		{"正常增长不回绕", 100, 200, false},
+		{"持平不回绕", 100, 100, false},
+		{"回绕需进位", 100, 50, true},
+		{"当前为 0（常见于未采集）不回绕", 100, 0, false},
+		{"上一轮为 0 不回绕", 0, 50, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := rebaseIfCounterReset(tc.baseline, tc.current); got != tc.want {
-				t.Errorf("rebaseIfCounterReset(%d, %d) = %v, want %v",
-					tc.baseline, tc.current, got, tc.want)
+			if got := counterWrapped(tc.lastRaw, tc.raw); got != tc.want {
+				t.Errorf("counterWrapped(%d, %d) = %v, want %v",
+					tc.lastRaw, tc.raw, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestEffectiveTrafficTotals 验证有效累计 = 原始计数器 + 跨重启进位。
+func TestEffectiveTrafficTotals(t *testing.T) {
+	metrics := map[string]interface{}{
+		"network": map[string]interface{}{"rx_total_bytes": 300, "tx_total_bytes": 100},
+	}
+	// 无进位：等于原始累计。
+	if rx, tx := effectiveTrafficTotals(0, 0, metrics); rx != 300 || tx != 100 {
+		t.Fatalf("carry 0: got %d/%d, want 300/100", rx, tx)
+	}
+	// 有进位：叠加到两个方向。
+	if rx, tx := effectiveTrafficTotals(700, 900, metrics); rx != 1000 || tx != 1000 {
+		t.Fatalf("carry added: got %d/%d, want 1000/1000", rx, tx)
+	}
+	// metrics 为空时只有进位。
+	if rx, tx := effectiveTrafficTotals(5, 6, nil); rx != 5 || tx != 6 {
+		t.Fatalf("empty metrics: got %d/%d, want 5/6", rx, tx)
 	}
 }

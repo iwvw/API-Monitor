@@ -227,13 +227,17 @@ export const resolveNetworkTotalBytes = (network, direction) => {
 
 export const getServerCycleParts = (server = {}) => {
   const network = server?.info?.network || {};
+  // 网卡累计计数器在主机重启后会归零；traffic_carry_* 是后端维护的跨重启累计进位，
+  // 有效累计 = 原始计数器 + carry。缺失时按 0 处理，保持旧库兼容。
+  const carryRx = toNumber(server?.traffic_carry_rx, 0);
+  const carryTx = toNumber(server?.traffic_carry_tx, 0);
   return {
     rx: getCycleByteParts(
-      resolveNetworkTotalBytes(network, 'rx'),
+      resolveNetworkTotalBytes(network, 'rx') + carryRx,
       server?.traffic_cycle_baseline_rx
     ),
     tx: getCycleByteParts(
-      resolveNetworkTotalBytes(network, 'tx'),
+      resolveNetworkTotalBytes(network, 'tx') + carryTx,
       server?.traffic_cycle_baseline_tx
     ),
   };
@@ -290,11 +294,13 @@ export const getTrafficQuota = (server = {}) => {
   const txBytes = toNumber(network.tx_total_bytes, NaN);
   const parsedRx = getByteParts(network.rx_total).bytes;
   const parsedTx = getByteParts(network.tx_total).bytes;
+  // 回退口径也要叠加跨重启进位（traffic_used_bytes 缺失时才走到这里）。
+  const carryTotal = toNumber(server?.traffic_carry_rx, 0) + toNumber(server?.traffic_carry_tx, 0);
   const used = Number.isFinite(rawUsed)
     ? rawUsed
     : Number.isFinite(rxBytes) && Number.isFinite(txBytes)
-      ? rxBytes + txBytes
-      : parsedRx + parsedTx;
+      ? rxBytes + txBytes + carryTotal
+      : parsedRx + parsedTx + carryTotal;
   if (limit <= 0) {
     return {
       limit,

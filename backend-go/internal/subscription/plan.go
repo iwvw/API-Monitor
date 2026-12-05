@@ -529,9 +529,9 @@ func loadServerTrafficQuotaStates(ctx context.Context, db *sql.DB, serverIDs []s
 		args = append(args, id)
 	}
 	queries := []string{
-		`SELECT id, COALESCE(traffic_limit_bytes, 0), COALESCE(traffic_limit_mode, 'total'), COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
-		`SELECT id, COALESCE(traffic_limit_bytes, 0), COALESCE(traffic_limit_mode, 'total'), 'none', 0, COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
-		`SELECT id, COALESCE(traffic_limit_bytes, 0), 'total', 'none', 0, COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
+		`SELECT id, COALESCE(traffic_limit_bytes, 0), COALESCE(traffic_limit_mode, 'total'), COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0), COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
+		`SELECT id, COALESCE(traffic_limit_bytes, 0), COALESCE(traffic_limit_mode, 'total'), 'none', 0, 0, 0, COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
+		`SELECT id, COALESCE(traffic_limit_bytes, 0), 'total', 'none', 0, 0, 0, COALESCE(cached_info, '{}') FROM server_accounts WHERE id IN (` + placeholders + `)`,
 	}
 	var lastErr error
 	for _, query := range queries {
@@ -546,12 +546,12 @@ func loadServerTrafficQuotaStates(ctx context.Context, db *sql.DB, serverIDs []s
 		}
 		for rows.Next() {
 			var serverID, limitMode, cycleType, cachedInfo string
-			var limitBytes, cycleBaseline int64
-			if err := rows.Scan(&serverID, &limitBytes, &limitMode, &cycleType, &cycleBaseline, &cachedInfo); err != nil {
+			var limitBytes, cycleBaseline, carryRx, carryTx int64
+			if err := rows.Scan(&serverID, &limitBytes, &limitMode, &cycleType, &cycleBaseline, &carryRx, &carryTx, &cachedInfo); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			usedBytes := trafficUsedForCycle(trafficUsedBytesFromCachedInfo(cachedInfo, limitMode), cycleType, cycleBaseline)
+			usedBytes := trafficUsedForCycle(trafficUsedBytesFromCachedInfo(cachedInfo, limitMode, carryRx, carryTx), cycleType, cycleBaseline)
 			limitBytes = maxInt64(limitBytes, 0)
 			states[serverID] = serverTrafficQuota{
 				UsedBytes:  usedBytes,
@@ -574,7 +574,7 @@ func loadServerTrafficQuotaStates(ctx context.Context, db *sql.DB, serverIDs []s
 	return states, nil
 }
 
-func trafficUsedBytesFromCachedInfo(raw, mode string) int64 {
+func trafficUsedBytesFromCachedInfo(raw, mode string, carryRx, carryTx int64) int64 {
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "{}" {
 		return 0
@@ -592,7 +592,8 @@ func trafficUsedBytesFromCachedInfo(raw, mode string) int64 {
 	if value := getFloatFromMap(network, "tx_total_bytes"); value > 0 {
 		txTotal = value
 	}
-	return trafficUsedBytesForMode(rxTotal, txTotal, mode)
+	// 叠加跨重启累计进位，保证主机重启后订阅用量不倒退。
+	return trafficUsedBytesForMode(rxTotal+float64(carryRx), txTotal+float64(carryTx), mode)
 }
 
 func trafficUsedForCycle(usedBytes int64, cycleType string, baseline int64) int64 {

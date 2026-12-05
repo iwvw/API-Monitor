@@ -111,6 +111,8 @@ const mergeRealtimeMetrics = (server, metrics, timestamp) => {
   const uptimeLabel = uptimeSeconds !== null
     ? ''
     : (typeof rawUptime === 'string' && rawUptime.trim() ? rawUptime.trim() : server.uptimeLabel);
+  const carryRx = toNumber(server.trafficCarryRx, 0);
+  const carryTx = toNumber(server.trafficCarryTx, 0);
   const trafficRxBytes = firstNumber(metrics, ['net_in_transfer', 'net_rx_total', 'rx_total_bytes'], firstNumber(network, ['rx_total_bytes'], server.trafficRxBytes));
   const trafficTxBytes = firstNumber(metrics, ['net_out_transfer', 'net_tx_total', 'tx_total_bytes'], firstNumber(network, ['tx_total_bytes'], server.trafficTxBytes));
   const networkTrafficBytes = firstNumber(network, ['traffic_used_bytes'], null);
@@ -120,9 +122,12 @@ const mergeRealtimeMetrics = (server, metrics, timestamp) => {
     ['traffic_limit_mode'],
     firstText(network, ['traffic_limit_mode'], server.trafficLimitMode || 'total'),
   ));
+  // 实时推送里没有周期基线/用量，不能拿原始计数器重算（否则重启后回落到近乎 0）；
+  // 优先沿用后端给出的周期用量，只有完全没有时才用「原始计数器 + 跨重启进位」兜底。
   const trafficUsedBytes = networkTrafficBytes
     ?? metricsTrafficBytes
-    ?? resolveTrafficUsedBytes(trafficRxBytes, trafficTxBytes, trafficLimitMode);
+    ?? server.trafficUsedBytes
+    ?? resolveTrafficUsedBytes(trafficRxBytes + carryRx, trafficTxBytes + carryTx, trafficLimitMode);
 
   return {
     ...server,
@@ -435,8 +440,8 @@ function ServerCard({ server }) {
   const diskText = compactDiskText(server);
   const rxSpeed = getByteParts(server.netRx);
   const txSpeed = getByteParts(server.netTx);
-  const rxTotal = getByteParts(server.trafficRxBytes);
-  const txTotal = getByteParts(server.trafficTxBytes);
+  const rxTotal = getByteParts((Number(server.trafficRxBytes) || 0) + (Number(server.trafficCarryRx) || 0));
+  const txTotal = getByteParts((Number(server.trafficTxBytes) || 0) + (Number(server.trafficCarryTx) || 0));
   const cpuDetailText = [
     compactLoad(server.load),
     hasValue(server.cpuTemp) ? `${Math.round(server.cpuTemp)}°C` : '',

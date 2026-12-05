@@ -1144,8 +1144,8 @@ func (s *Service) checkMetricAlerts(ctx context.Context, db *sql.DB, serverID st
 	var trafficAlertPercent float64
 	var cachedInfo sql.NullString
 	var trafficCycleType string
-	var trafficCycleBaseline int64
-	_ = checkDB.QueryRowContext(ctx, `SELECT name, host, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, cached_info, COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0) FROM server_accounts WHERE id = ?`, serverID).Scan(&serverName, &serverHost, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &cachedInfo, &trafficCycleType, &trafficCycleBaseline)
+	var trafficCycleBaseline, trafficCarryRx, trafficCarryTx int64
+	_ = checkDB.QueryRowContext(ctx, `SELECT name, host, traffic_limit_bytes, COALESCE(traffic_limit_mode, 'total'), traffic_alert_enabled, traffic_alert_percent, cached_info, COALESCE(traffic_cycle_type, 'none'), COALESCE(traffic_cycle_baseline, 0), COALESCE(traffic_carry_rx, 0), COALESCE(traffic_carry_tx, 0) FROM server_accounts WHERE id = ?`, serverID).Scan(&serverName, &serverHost, &trafficLimitBytes, &trafficLimitMode, &trafficAlertEnabled, &trafficAlertPercent, &cachedInfo, &trafficCycleType, &trafficCycleBaseline, &trafficCarryRx, &trafficCarryTx)
 	if serverName == "" {
 		serverName = serverID
 	}
@@ -1158,7 +1158,7 @@ func (s *Service) checkMetricAlerts(ctx context.Context, db *sql.DB, serverID st
 	if trafficLimitBytes > 0 && cachedInfo.Valid && cachedInfo.String != "" {
 		var cached map[string]interface{}
 		if err := json.Unmarshal([]byte(cachedInfo.String), &cached); err == nil {
-			trafficUsedBytes = trafficUsedForCycle(trafficUsedBytesFromMetrics(cached, trafficLimitMode), trafficCycleType, trafficCycleBaseline)
+			trafficUsedBytes = trafficUsedForCycle(trafficUsedBytesFromMetricsWithCarry(cached, trafficLimitMode, trafficCarryRx, trafficCarryTx), trafficCycleType, trafficCycleBaseline)
 			trafficPercent = (float64(trafficUsedBytes) / float64(trafficLimitBytes)) * 100
 		}
 	}
