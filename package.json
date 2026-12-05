@@ -115,10 +115,11 @@
     "zod": "^4.6.7",
     "follow-redirects": "^1.16.2",
     "eslint": {
-      "minimatch": "^11.0.5"
+      "minimatch": "^11.0.10"
     },
     "@eslint/config-array": {
-      "minimatch": "^11.0.5"
-    }
+      "minimatch": "^11.0.10"
+    },
+    "ws": "~8.23.1"
   }
 }
