@@ -247,54 +247,92 @@ func splitThinkingLevel(id string) (base, suffix string, ok bool) {
 	return "", "", false
 }
 
-// thinkingLevelRank 返回档位高低排名（越小越高），未识别返回最大。
-func thinkingLevelRank(suffix string) int {
-	for i, s := range thinkingLevelSuffixes {
-		if s == suffix {
-			return i
-		}
-	}
-	return len(thinkingLevelSuffixes)
-}
-
-// CollapseThinkingVariants 把同一底座的多个思考强度变体折叠成一个条目。
+// ThinkingVariantLevels 返回「基础模型名 → 可选思考档位后缀（从高到低）」。
 //
-// 规则：只有当某个底座确实存在多个档位变体时才折叠（只保留档位最高的那个），
-// 否则保持原名。例如 gemini-4-hydrogen-{low,medium,high,xhigh} 折叠为
-// gemini-4-hydrogen-xhigh；而 gpt-oss-120b-medium 虽以 -medium 结尾但没有兄弟
-// 变体，原样保留。被隐藏的档位仍可按原 ID 直接调用（中继不做白名单拦截），
-// 只是不再出现在模型列表里，避免列表被「每个强度一个模型」刷屏。
-func CollapseThinkingVariants(models map[string]ModelInfo) map[string]ModelInfo {
-	if len(models) == 0 {
-		return models
-	}
-	// base -> 该底座最长的档位后缀排名（越小越高），用 rank 选代表。
-	bestRankByBase := map[string]int{}
-	multiByBase := map[string]int{}
+// 只收录有两个及以上档位变体的底座（单变体如 gpt-oss-120b-medium 不算）。
+// 请求路由据此把基础名解析回具体上游变体。
+func ThinkingVariantLevels(models map[string]ModelInfo) map[string][]string {
+	grouped := map[string]map[string]bool{}
 	for id := range models {
 		base, suffix, ok := splitThinkingLevel(id)
 		if !ok {
 			continue
 		}
-		multiByBase[base]++
-		rank := thinkingLevelRank(suffix)
-		if cur, seen := bestRankByBase[base]; !seen || rank < cur {
-			bestRankByBase[base] = rank
+		if grouped[base] == nil {
+			grouped[base] = map[string]bool{}
+		}
+		grouped[base][suffix] = true
+	}
+	out := map[string][]string{}
+	for base, set := range grouped {
+		if len(set) < 2 {
+			continue
+		}
+		// 按 thinkingLevelSuffixes 的高→低顺序输出（去掉前导 -，如 xhigh/high/...）。
+		ordered := make([]string, 0, len(set))
+		for _, s := range thinkingLevelSuffixes {
+			if set[s] {
+				ordered = append(ordered, strings.TrimPrefix(s, "-"))
+			}
+		}
+		out[base] = ordered
+	}
+	return out
+}
+
+// defaultVariantSuffix 选择默认档位：优先 high，没有则用最高档（levels 已从高到低）。
+func defaultVariantSuffix(levels []string) string {
+	for _, l := range levels {
+		if l == "high" {
+			return "high"
 		}
 	}
+	if len(levels) > 0 {
+		return levels[0]
+	}
+	return "high"
+}
 
+// stripThinkingLevelLabel 去掉展示名末尾的档位括号（如 " (XHigh)"）。
+func stripThinkingLevelLabel(name string) string {
+	trimmed := strings.TrimSpace(name)
+	lower := strings.ToLower(trimmed)
+	for _, label := range []string{"(xhigh)", "(high)", "(medium)", "(low)"} {
+		if strings.HasSuffix(lower, " "+label) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(label)-1])
+		}
+	}
+	return trimmed
+}
+
+// CollapseThinkingVariants 把同一底座的多个思考强度变体折叠成一个「基础名」条目。
+//
+// 上游会为同一模型的不同思考强度各发一个 ID（gemini-4-hydrogen-low/medium/high/xhigh），
+// 直接列出会让模型列表非常杂乱。这里按底座折叠成基础名（gemini-4-hydrogen），
+// 展示名里的档位括号也一并去掉；具体档位留到请求时按 reasoning_effort / thinking.level
+// 解析（见 ThinkingVariantLevels）。只有确实有多个档位变体的底座才折叠，单变体
+// （如 gpt-oss-120b-medium）原样保留。被折叠的档位仍可按原 ID 直接调用。
+func CollapseThinkingVariants(models map[string]ModelInfo) map[string]ModelInfo {
+	if len(models) == 0 {
+		return models
+	}
+	variants := ThinkingVariantLevels(models)
 	collapsed := make(map[string]ModelInfo, len(models))
+	handled := map[string]bool{}
 	for id, info := range models {
-		base, suffix, ok := splitThinkingLevel(id)
-		// 单变体（或非档位后缀）原样保留。
-		if !ok || multiByBase[base] < 2 {
+		base, _, ok := splitThinkingLevel(id)
+		levels, isVariant := variants[base]
+		if !ok || !isVariant {
 			collapsed[id] = info
 			continue
 		}
-		// 多变体：只保留档位最高的变体。
-		if thinkingLevelRank(suffix) == bestRankByBase[base] {
-			collapsed[id] = info
+		if handled[base] {
+			continue
 		}
+		handled[base] = true
+		chosen := models[base+"-"+defaultVariantSuffix(levels)]
+		chosen.DisplayName = stripThinkingLevelLabel(chosen.DisplayName)
+		collapsed[base] = chosen
 	}
 	return collapsed
 }

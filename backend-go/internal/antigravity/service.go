@@ -13,11 +13,11 @@ import (
 	"time"
 
 	"github.com/iwvw/api-monitor/backend-go/internal/accountpick"
+	engineag "github.com/iwvw/api-monitor/backend-go/internal/antigravity/engine/pkg/antigravity"
 	"github.com/iwvw/api-monitor/backend-go/internal/applog"
 	"github.com/iwvw/api-monitor/backend-go/internal/config"
 	"github.com/iwvw/api-monitor/backend-go/internal/database"
 	"github.com/iwvw/api-monitor/backend-go/internal/secure"
-	engineag "github.com/iwvw/api-monitor/backend-go/internal/antigravity/engine/pkg/antigravity"
 )
 
 // Account 是一个 Google 账号（Claude 订阅）的 OAuth 凭证。
@@ -185,10 +185,10 @@ type Service struct {
 
 	// callMu 保护调用计数持久化状态：callCounts 是自上次落盘以来的未落盘增量，
 	// callBase 是已落盘累计基线（进程启动时从 DB 恢复）。
-	callMu         sync.Mutex
-	callCounts     map[string]int64
-	callBase       map[string]int64
-	callFlushOnce  sync.Once
+	callMu        sync.Mutex
+	callCounts    map[string]int64
+	callBase      map[string]int64
+	callFlushOnce sync.Once
 
 	// 实际用量：内存增量按「站点时区日期 × 账号 × 模型」累加，定期落盘。
 	usageMu      sync.Mutex
@@ -198,6 +198,12 @@ type Service struct {
 	locMu      sync.Mutex
 	locCache   *time.Location
 	locCacheAt time.Time
+
+	// modelVariantMu 保护 modelVariants：基础模型名 → 可选思考档位后缀（从高到低）。
+	// 由 fetchExposedModels 在拉取模型目录（并集）时刷新；请求路由时把对外暴露的
+	// 基础名解析回具体上游变体 ID。
+	modelVariantMu sync.RWMutex
+	modelVariants  map[string][]string
 }
 
 // SetNotifier 注入外部通知系统。
@@ -225,6 +231,7 @@ func New(cfg config.Config) *Service {
 		usagePending:  map[usageKey]*usageDelta{},
 		cooldownUntil: map[string]time.Time{},
 		quotaSnap:     accountpick.NewSnapshot(),
+		modelVariants: map[string][]string{},
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -332,11 +339,14 @@ func (s *Service) Settings() Settings {
 }
 
 // resolveUpstreamModel 把外部客户端请求的模型名反查回上游 ID。
-// 遍历 ModelAliases，若 value（对外别名）== requested，返回对应 key（上游 ID）；
-// 未命中则原样返回 requested（未配别名或本来就是上游 ID）。
-func (s *Service) resolveUpstreamModel(requested string) string {
-	requested = s.stripModelPrefix(requested)
-	if strings.TrimSpace(requested) == "" {
+//
+// 顺序：① 剥掉插件前缀；② 命中 ModelAliases（value == requested）直接返回上游 ID；
+// ③ 若是被折叠的「基础模型名」，按请求的思考档位解析回具体上游变体
+// （如 gemini-4-hydrogen + effort=low → gemini-4-hydrogen-low，缺省 high）；
+// ④ 都不命中则原样返回（未配别名或本来就是上游 ID）。
+func (s *Service) resolveUpstreamModel(requested, level string) string {
+	requested = strings.TrimSpace(s.stripModelPrefix(requested))
+	if requested == "" {
 		return requested
 	}
 	for upstreamID, alias := range s.Settings().ModelAliases {
@@ -344,7 +354,74 @@ func (s *Service) resolveUpstreamModel(requested string) string {
 			return upstreamID
 		}
 	}
+	if upstream := s.resolveThinkingVariant(requested, level); upstream != "" {
+		return upstream
+	}
 	return requested
+}
+
+// requestThinkingLevel 从 Claude 请求里取出请求方指定的思考档位（effort 优先，
+// 与引擎 buildGenerationConfig 的口径一致）。
+func requestThinkingLevel(req *engineag.ClaudeRequest) string {
+	if req == nil {
+		return ""
+	}
+	if req.OutputConfig != nil && strings.TrimSpace(req.OutputConfig.Effort) != "" {
+		return req.OutputConfig.Effort
+	}
+	if req.Thinking != nil && strings.TrimSpace(req.Thinking.Level) != "" {
+		return req.Thinking.Level
+	}
+	return ""
+}
+
+// normalizeThinkingLevel 把请求里的档位名归一化到上游后缀档位之一；未指定返回空串。
+func normalizeThinkingLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "xhigh", "x-high":
+		return "xhigh"
+	case "high":
+		return "high"
+	case "medium":
+		return "medium"
+	case "low", "minimal":
+		return "low"
+	}
+	return ""
+}
+
+// resolveThinkingVariant 把被折叠的基础模型名解析回具体上游变体 ID。
+// 不是折叠底座时返回空串；档位未指定或该档位不存在时回落到默认档位（优先 high）。
+func (s *Service) resolveThinkingVariant(base, level string) string {
+	s.modelVariantMu.RLock()
+	levels := s.modelVariants[strings.ToLower(strings.TrimSpace(base))]
+	s.modelVariantMu.RUnlock()
+	if len(levels) == 0 {
+		return ""
+	}
+	if want := normalizeThinkingLevel(level); want != "" {
+		for _, l := range levels {
+			if l == want {
+				return base + "-" + want
+			}
+		}
+	}
+	for _, l := range levels {
+		if l == "high" {
+			return base + "-high"
+		}
+	}
+	return base + "-" + levels[0]
+}
+
+// setModelVariants 刷新「基础模型名 → 可选档位」缓存（拉取模型目录时调用）。
+func (s *Service) setModelVariants(variants map[string][]string) {
+	if variants == nil {
+		variants = map[string][]string{}
+	}
+	s.modelVariantMu.Lock()
+	s.modelVariants = variants
+	s.modelVariantMu.Unlock()
 }
 
 // aliasForUpstream 返回上游模型 ID 配置的对外别名；未配置返回空串。
@@ -664,7 +741,7 @@ func (s *Service) ForwardClaude(ctx context.Context, w http.ResponseWriter, body
 		return fmt.Errorf("缺少 model")
 	}
 	originalModel := claudeReq.Model
-	mappedModel := s.resolveUpstreamModel(claudeReq.Model)
+	mappedModel := s.resolveUpstreamModel(claudeReq.Model, requestThinkingLevel(&claudeReq))
 
 	proxyURI, err := s.resolveProxy(ctx)
 	if err != nil {
@@ -814,11 +891,10 @@ func (s *Service) attemptClaudeForward(ctx context.Context, w http.ResponseWrite
 	return attemptResult{wrote: wrote}
 }
 
-// FetchModels 用指定账号从上游拉取模型列表。
+// FetchModels 用指定账号从上游拉取模型列表（已按命名空间过滤）。
 //
-// 返回值先按静态目录取交集（上游 fetchAvailableModels 会把内部实验代号
-// tab_jump_flash_lite_preview 之类一起返回），再把同一底座的思考强度变体
-// （-low/-medium/-high/-xhigh）折叠成一个，避免模型列表被「每个强度一个模型」刷屏。
+// 注意：这里**不折叠**思考档位变体，折叠发生在并集之后（fetchExposedModels），
+// 因为折叠只需要对外一份，而档位→具体变体的映射要对全部账号取并集后再算。
 func (s *Service) FetchModels(ctx context.Context, email string) (map[string]engineag.ModelInfo, error) {
 	acc := s.findAccount(email)
 	if acc == nil {
@@ -840,16 +916,16 @@ func (s *Service) FetchModels(ctx context.Context, email string) (map[string]eng
 	if err != nil {
 		return nil, err
 	}
-	return engineag.CollapseThinkingVariants(engineag.FilterExposedModels(models.Models)), nil
+	return engineag.FilterExposedModels(models.Models), nil
 }
 
 // QuotaView 是账号配额摘要的归一化展示结构。
 type QuotaView struct {
-	Email      string               `json:"email"`
-	PlanType   string               `json:"planType"`
-	Credits    []engineag.AvailableCredit `json:"credits,omitempty"`
-	Groups     []engineag.UserQuotaGroup `json:"groups,omitempty"`
-	Raw        map[string]any       `json:"-"`
+	Email    string                     `json:"email"`
+	PlanType string                     `json:"planType"`
+	Credits  []engineag.AvailableCredit `json:"credits,omitempty"`
+	Groups   []engineag.UserQuotaGroup  `json:"groups,omitempty"`
+	Raw      map[string]any             `json:"-"`
 }
 
 // FetchQuota 拉取指定账号的配额摘要：AI Credits 余额 + bucket 窗口。
@@ -893,7 +969,8 @@ func (s *Service) FetchQuota(ctx context.Context, email string) (*QuotaView, err
 }
 
 // findAccount 按 email 查找账号。
-func (s *Service) findAccount(email string) *Account {	if email == "" {
+func (s *Service) findAccount(email string) *Account {
+	if email == "" {
 		return s.pickAccount()
 	}
 	st := s.Settings()
@@ -1152,7 +1229,6 @@ func (s *Service) quotaMonitorOnceNow(ctx context.Context) {
 	}
 }
 
-
 // syncEndpointModels 在插件启动后异步同步模型列表到网关端点表（只更新 models 列）。
 func (s *Service) syncEndpointModels() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1184,4 +1260,3 @@ func (s *Service) syncEndpointModels() {
 		UPDATE modelhub_endpoints SET models = ?, last_checked = ? WHERE id = ?`,
 		string(modelsJSON), time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
 }
-

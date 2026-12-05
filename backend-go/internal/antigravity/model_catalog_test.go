@@ -136,55 +136,102 @@ func TestIsExposedModelCaseInsensitive(t *testing.T) {
 	}
 }
 
-// TestCollapseThinkingVariants 覆盖「同一底座的思考档位变体折叠成一个」。
+// TestCollapseThinkingVariants 覆盖「同一底座的思考档位变体折叠成基础名」。
 //
 // 上游对同一模型的不同思考强度各发一个 ID，直接列出会让模型列表非常杂乱；
-// 折叠后每个底座只保留档位最高的变体，被隐藏的档位仍可按原 ID 直接调用。
+// 折叠后每个底座只保留一个「基础名」条目，具体档位留到请求时解析。
 func TestCollapseThinkingVariants(t *testing.T) {
 	upstream := map[string]engineag.ModelInfo{
-		// 四档：只保留 xhigh。
-		"gemini-4-hydrogen-low":    {},
-		"gemini-4-hydrogen-medium": {},
-		"gemini-4-hydrogen-high":   {},
-		"gemini-4-hydrogen-xhigh":  {},
-		// 三档：只保留 high。
-		"gemini-4-carbon-low":    {},
-		"gemini-4-carbon-medium": {},
-		"gemini-4-carbon-high":   {},
-		// 带 tiered 子族的档位：折叠到 tiered-xhigh。
+		"gemini-4-hydrogen-low":          {DisplayName: "Gemini 4 Hydrogen (Low)"},
+		"gemini-4-hydrogen-medium":       {DisplayName: "Gemini 4 Hydrogen (Medium)"},
+		"gemini-4-hydrogen-high":         {DisplayName: "Gemini 4 Hydrogen (High)"},
+		"gemini-4-hydrogen-xhigh":        {DisplayName: "Gemini 4 Hydrogen (XHigh)"},
+		"gemini-4-carbon-low":            {},
+		"gemini-4-carbon-medium":         {},
+		"gemini-4-carbon-high":           {},
 		"gemini-4-hydrogen-tiered-high":  {},
 		"gemini-4-hydrogen-tiered-xhigh": {},
-		// 单变体/无档位后缀：原样保留。
-		"gpt-oss-120b-medium":     {},
-		"gemini-4-hydrogen-sonar": {},
-		"gemini-3-flash":          {},
+		"gpt-oss-120b-medium":            {},
+		"gemini-4-hydrogen-sonar":        {},
+		"gemini-3-flash":                 {},
 	}
 
 	got := engineag.CollapseThinkingVariants(upstream)
 
 	keep := []string{
-		"gemini-4-hydrogen-xhigh", "gemini-4-carbon-high", "gemini-4-hydrogen-tiered-xhigh",
+		"gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-hydrogen-tiered",
 		"gpt-oss-120b-medium", "gemini-4-hydrogen-sonar", "gemini-3-flash",
 	}
 	for _, id := range keep {
 		if _, ok := got[id]; !ok {
-			t.Errorf("折叠后应保留 %q", id)
+			t.Errorf("折叠后应保留基础名 %q", id)
 		}
 	}
-	drop := []string{
-		"gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
-		"gemini-4-carbon-low", "gemini-4-carbon-medium",
-		"gemini-4-hydrogen-tiered-high",
-	}
-	for _, id := range drop {
+	for _, id := range []string{
+		"gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh",
+		"gemini-4-carbon-low", "gemini-4-carbon-medium", "gemini-4-carbon-high",
+		"gemini-4-hydrogen-tiered-high", "gemini-4-hydrogen-tiered-xhigh",
+	} {
 		if _, ok := got[id]; ok {
-			t.Errorf("折叠后不应保留 %q", id)
+			t.Errorf("档位变体 %q 不应单独出现", id)
 		}
 	}
-
+	if dn := got["gemini-4-hydrogen"].DisplayName; dn != "Gemini 4 Hydrogen" {
+		t.Errorf("折叠后展示名 = %q, want Gemini 4 Hydrogen（去掉档位括号）", dn)
+	}
 	// 不得修改入参。
 	if len(upstream) != 12 {
 		t.Errorf("CollapseThinkingVariants 不应修改入参, got %d entries", len(upstream))
+	}
+}
+
+// TestThinkingVariantLevels 覆盖「基础名 → 可用档位（从高到低）」。
+func TestThinkingVariantLevels(t *testing.T) {
+	upstream := map[string]engineag.ModelInfo{
+		"gemini-4-hydrogen-low":    {},
+		"gemini-4-hydrogen-medium": {},
+		"gemini-4-hydrogen-high":   {},
+		"gemini-4-hydrogen-xhigh":  {},
+		"gemini-4-carbon-low":      {},
+		"gemini-4-carbon-medium":   {},
+		"gemini-4-carbon-high":     {},
+		"gpt-oss-120b-medium":      {},
+	}
+	levels := engineag.ThinkingVariantLevels(upstream)
+	got := levels["gemini-4-hydrogen"]
+	want := []string{"xhigh", "high", "medium", "low"}
+	if len(got) != len(want) {
+		t.Fatalf("hydrogen levels = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("hydrogen levels = %v, want %v", got, want)
+		}
+	}
+	if _, ok := levels["gpt-oss-120b"]; ok {
+		t.Error("单变体不应出现在档位表里")
+	}
+}
+
+// TestResolveThinkingVariant 覆盖「基础名 + 档位 → 具体上游变体」。
+func TestResolveThinkingVariant(t *testing.T) {
+	s := &Service{}
+	s.setModelVariants(map[string][]string{
+		"gemini-4-hydrogen": {"xhigh", "high", "medium", "low"},
+		"gemini-4-carbon":   {"high", "medium", "low"},
+	})
+	cases := []struct{ base, level, want string }{
+		{"gemini-4-hydrogen", "low", "gemini-4-hydrogen-low"},
+		{"gemini-4-hydrogen", "xhigh", "gemini-4-hydrogen-xhigh"},
+		{"gemini-4-hydrogen", "", "gemini-4-hydrogen-high"}, // 默认 high
+		{"gemini-4-hydrogen", "minimal", "gemini-4-hydrogen-low"},
+		{"gemini-4-carbon", "xhigh", "gemini-4-carbon-high"}, // 无 xhigh，回落 high
+		{"gemini-3-flash", "high", ""},                       // 非折叠底座
+	}
+	for _, c := range cases {
+		if got := s.resolveThinkingVariant(c.base, c.level); got != c.want {
+			t.Errorf("resolveThinkingVariant(%q,%q) = %q, want %q", c.base, c.level, got, c.want)
+		}
 	}
 }
 

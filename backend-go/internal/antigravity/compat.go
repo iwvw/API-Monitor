@@ -61,7 +61,7 @@ func (s *Service) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	// 多账号取并集：不同账号的模型权限不同，只按单个账号拉会让别的账号独有的
 	// 模型从 /v1/models 里消失，网关据此刷新端点列表时也会漏掉。
-	models := s.fetchModelsUnion(ctx)
+	models := s.fetchExposedModels(ctx)
 	if len(models) == 0 {
 		// 上游拉取失败时返回非 2xx，而不是 200 + 空列表：网关侧 listModelsWithPricing
 		// 会把「验证成功但空列表」当成真实空并覆盖已获取的模型，导致端点不稳定时
@@ -416,7 +416,7 @@ func (s *Service) attemptOpenAIChat(ctx context.Context, w http.ResponseWriter, 
 	s.incrementCall(acc.Email)
 	opts := engineag.DefaultTransformOptions()
 	opts.EnableIdentityPatch = true
-	geminiBody, err := engineag.TransformClaudeToGeminiWithOptions(claudeReq, acc.ProjectID, s.resolveUpstreamModel(claudeReq.Model), opts)
+	geminiBody, err := engineag.TransformClaudeToGeminiWithOptions(claudeReq, acc.ProjectID, s.resolveUpstreamModel(claudeReq.Model, requestThinkingLevel(claudeReq)), opts)
 	if err != nil {
 		return attemptResult{err: fmt.Errorf("请求转换失败: %w", err)}
 	}

@@ -601,7 +601,7 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		models = m
 	} else {
 		// 全部账号取并集；一个账号都拉不到才算失败。
-		models = s.fetchModelsUnion(ctx)
+		models = s.fetchExposedModels(ctx)
 		if len(models) == 0 {
 			response.JSON(w, http.StatusOK, map[string]interface{}{"success": false, "error": "没有可用账号或全部账号拉取失败"})
 			return
@@ -931,11 +931,23 @@ func (s *Service) fetchModelNamesNoFallback(ctx context.Context) []string {
 	return s.fetchModelNamesUnion(ctx)
 }
 
-// fetchModelNamesUnion 遍历所有可用账号拉模型目录并取并集。
+// fetchExposedModels 拉取全部账号模型并集 → 刷新「基础名→档位」缓存 → 折叠思考档位变体，
+// 得到对外暴露的模型表。所有对外列表（/v1/models、/models、端点刷新）都走它，
+// 保证「列表里看到的名字」与「请求时能解析回上游变体的名字」一致。
+func (s *Service) fetchExposedModels(ctx context.Context) map[string]engineag.ModelInfo {
+	union := s.fetchModelsUnion(ctx)
+	if len(union) == 0 {
+		return union
+	}
+	s.setModelVariants(engineag.ThinkingVariantLevels(union))
+	return engineag.CollapseThinkingVariants(union)
+}
+
+// fetchModelNamesUnion 遍历所有可用账号拉模型目录并取并集，折叠思考档位变体后返回名字。
 //
 // 单个账号失败只跳过它（不影响其它账号）；至少一个账号成功即视为本轮成功。
 func (s *Service) fetchModelNamesUnion(ctx context.Context) []string {
-	models := s.fetchModelsUnion(ctx)
+	models := s.fetchExposedModels(ctx)
 	out := make([]string, 0, len(models))
 	for id := range models {
 		out = append(out, id)
