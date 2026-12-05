@@ -190,6 +190,7 @@ module.exports = [
       'test/**',
       '*.min.js',
       'agent-rust/**',
+      'mobile-android/**/build/**', // Android 构建产物
       'modules/_template/**', // 模板文件包含占位符语法
       'plugin/**', // 浏览器扩展使用特殊 API
       'src/pwa-public/vendor/**', // 第三方 vendor 归档（Draw.io 等）
