@@ -4452,6 +4452,17 @@ func TestSyncTrafficCycleBaselinesAccumulatesCarryAcrossReboot(t *testing.T) {
 		t.Fatalf("initial carry/last_raw = %d/%d %d/%d, want 0/0 1000/500", carryRx, carryTx, lastRawRx, lastRawTx)
 	}
 
+	// 中间轮未采集到 network 字段：raw 解析为 0，不得把 last_raw 覆盖成 0，
+	// 否则重启后的真实回绕无法识别、跨重启进位丢失。
+	if _, err := db.ExecContext(ctx, `UPDATE server_accounts SET cached_info = '{"cpu":1}' WHERE id = 'reboot-server'`); err != nil {
+		t.Fatalf("simulate missing network metrics: %v", err)
+	}
+	service.syncTrafficCycleBaselines(ctx, db)
+	read()
+	if lastRawRx != 1000 || lastRawTx != 500 {
+		t.Fatalf("last_raw must survive a no-network round: %d/%d, want 1000/500", lastRawRx, lastRawTx)
+	}
+
 	// 模拟主机重启：原始计数器归零后重新累计到 100/50。
 	if _, err := db.ExecContext(ctx, `UPDATE server_accounts SET cached_info = '{"net_in_transfer":100,"net_out_transfer":50}' WHERE id = 'reboot-server'`); err != nil {
 		t.Fatalf("simulate reboot: %v", err)

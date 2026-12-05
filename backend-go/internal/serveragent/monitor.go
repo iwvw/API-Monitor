@@ -142,8 +142,19 @@ func (s *Service) syncTrafficCycleBaselines(ctx context.Context, db *sql.DB) {
 		}
 		effRx, effTx := rawRx+carryRx, rawTx+carryTx
 
+		// raw == 0 通常是本轮未采集（cached_info 缺 network 字段），不是计数器真的
+		// 归零：保留上一轮的非零观测值，否则下一轮恢复上报后就再也识别不出真正的
+		// 回绕（last_raw 已被 0 覆盖），跨重启进位会丢失。
+		nextRawRx, nextRawTx := rawRx, rawTx
+		if nextRawRx == 0 && c.lastRawRx > 0 {
+			nextRawRx = c.lastRawRx
+		}
+		if nextRawTx == 0 && c.lastRawTx > 0 {
+			nextRawTx = c.lastRawTx
+		}
+
 		nowStr := time.Now().UTC().Format(time.RFC3339)
-		counterChanged := carryRx != c.carryRx || carryTx != c.carryTx || rawRx != c.lastRawRx || rawTx != c.lastRawTx
+		counterChanged := carryRx != c.carryRx || carryTx != c.carryTx || nextRawRx != c.lastRawRx || nextRawTx != c.lastRawTx
 
 		setBaselineRx := false
 		setBaseline := false
@@ -189,7 +200,7 @@ func (s *Service) syncTrafficCycleBaselines(ctx context.Context, db *sql.DB) {
 			"traffic_carry_rx = ?", "traffic_carry_tx = ?",
 			"traffic_last_raw_rx = ?", "traffic_last_raw_tx = ?",
 		}
-		args := []interface{}{carryRx, carryTx, rawRx, rawTx}
+		args := []interface{}{carryRx, carryTx, nextRawRx, nextRawTx}
 		if setBaselineRx {
 			sets = append(sets, "traffic_cycle_baseline_rx = ?", "traffic_cycle_baseline_tx = ?")
 			args = append(args, effRx, effTx)
