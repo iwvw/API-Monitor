@@ -187,3 +187,19 @@ func TestCollapseThinkingVariants(t *testing.T) {
 		t.Errorf("CollapseThinkingVariants 不应修改入参, got %d entries", len(upstream))
 	}
 }
+
+// TestStaticDisplayName 确认静态目录能给出可信展示名（上游 displayName 对存量模型不可靠）。
+func TestStaticDisplayName(t *testing.T) {
+	cases := map[string]string{
+		"gemini-2.5-flash":        "Gemini 2.5 Flash",
+		"Gemini-2.5-Flash":        "Gemini 2.5 Flash", // 大小写不敏感
+		"gemini-3.8-flash-tiered": "Gemini 3.8 Flash (Tiered)",
+		"claude-opus-5-5-high":    "Claude Opus 5.5 (High)",
+		"gemini-4-hydrogen-sonar": "", // 未登记，交给上游
+	}
+	for id, want := range cases {
+		if got := engineag.StaticDisplayName(id); got != want {
+			t.Errorf("StaticDisplayName(%q) = %q, want %q", id, got, want)
+		}
+	}
+}

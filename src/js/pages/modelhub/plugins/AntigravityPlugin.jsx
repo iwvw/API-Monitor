@@ -40,13 +40,18 @@ const ANTIGRAVITY_MODEL_COLUMNS = [
   { id: 'thinking', role: 'meta', align: 'center' },
 ];
 
-// fmtTokenLimit 把 maxOutputTokens 渲染成 200K / 1M；缺失返回「—」。
+// fmtTokenLimit 把 maxOutputTokens 渲染成 64K / 128K / 1M；缺失返回「—」。
+// 上游额度混用 10 进制（128000）与 2 的幂（65536/262144），两种都尽量格式化成 K/M。
 const fmtTokenLimit = n => {
   const v = Number(n) || 0;
   if (v <= 0) return '—';
-  if (v >= 1000000 && v % 1000000 === 0) return `${v / 1000000}M`;
+  if (v >= 1048576) {
+    const m = v / 1048576;
+    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+  }
   if (v % 1000 === 0) return `${v / 1000}K`;
-  return String(v);
+  if (v % 1024 === 0) return `${v / 1024}K`;
+  return `${Math.round(v / 1024)}K`;
 };
 
 // 配额标签中文化：上游返回的英文标签映射为中文，未命中时原样返回。

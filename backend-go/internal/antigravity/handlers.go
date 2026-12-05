@@ -619,10 +619,16 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 	out := make([]map[string]interface{}, 0, len(names))
 	for _, n := range names {
 		mi := models[n]
+		// 静态目录登记过的公开模型用本地展示名（上游 displayName 对存量模型不可靠）；
+		// 未登记的新模型回退上游返回值。
+		displayName := mi.DisplayName
+		if static := engineag.StaticDisplayName(n); static != "" {
+			displayName = static
+		}
 		out = append(out, map[string]interface{}{
 			"id":               n,
 			"alias":            s.aliasForUpstream(n),
-			"displayName":      mi.DisplayName,
+			"displayName":      displayName,
 			"maxTokens":        mi.MaxTokens,
 			"maxOutputTokens":  mi.MaxOutputTokens,
 			"supportsThinking": mi.SupportsThinking,

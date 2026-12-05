@@ -91,12 +91,16 @@ func (s *Service) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 			outID = alias
 		}
 		outID = s.prefixModel(outID)
+		displayName := models[id].DisplayName
+		if static := engineag.StaticDisplayName(id); static != "" {
+			displayName = static
+		}
 		data = append(data, map[string]interface{}{
 			"id":          outID,
 			"object":      "model",
 			"created":     0,
 			"owned_by":    "antigravity",
-			"displayName": models[id].DisplayName,
+			"displayName": displayName,
 		})
 	}
 	response.JSON(w, http.StatusOK, map[string]interface{}{"object": "list", "data": data})

@@ -299,6 +299,32 @@ func CollapseThinkingVariants(models map[string]ModelInfo) map[string]ModelInfo 
 	return collapsed
 }
 
+// staticDisplayNames 是静态目录里登记的「模型 ID → 展示名」（小写 id）。
+var staticDisplayNames = func() map[string]string {
+	names := make(map[string]string)
+	add := func(list []modelDef) {
+		for _, m := range list {
+			if m.DisplayName != "" {
+				names[strings.ToLower(m.ID)] = m.DisplayName
+			}
+		}
+	}
+	add(claudeModels)
+	add(geminiModels)
+	add(ossModels)
+	return names
+}()
+
+// StaticDisplayName 返回静态目录登记的展示名，未登记返回空串。
+//
+// 上游 fetchAvailableModels 的 displayName 并不总是可信：实测会把存量
+// gemini-2.5-flash 标成「Gemini 3.5 Flash Lite」，部分条目（如
+// gemini-4-hydrogen-sonar）直接为空。对静态目录里已登记的公开模型，用它作为
+// 权威展示名；未登记的新模型才回退到上游返回的 displayName。
+func StaticDisplayName(modelID string) string {
+	return staticDisplayNames[strings.ToLower(strings.TrimSpace(modelID))]
+}
+
 // MaxCompletionTokensFor 返回模型允许的最大输出 tokens。
 // 未知模型回落到历史默认值，避免改变既有行为。
 func MaxCompletionTokensFor(modelID string) int {
