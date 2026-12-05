@@ -167,35 +167,54 @@ func LookupModelLimit(modelID string) (modelLimit, bool) {
 	return best, found
 }
 
-// exposedModelIDs 是允许对外暴露的模型 ID 集合（小写）。
+// exposedModelPrefixes 允许对外暴露的模型命名空间（小写）。
 //
 // 上游 fetchAvailableModels 会返回大量内部实验代号（例如
-// tab_jump_flash_lite_preview），直接透传会把它们当成正式模型名暴露给客户端，
-// 既容易误用也会随上游灰度随时消失。因此对外模型 = 静态目录 ∩ 上游返回，
-// 与 CLIProxyAPI 的 filterAntigravityModels 语义一致。
-var exposedModelIDs = func() map[string]struct{} {
-	ids := make(map[string]struct{})
-	add := func(list []modelDef) {
-		for _, m := range list {
-			ids[strings.ToLower(m.ID)] = struct{}{}
-		}
-	}
-	add(claudeModels)
-	add(geminiModels)
-	add(ossModels)
-	return ids
-}()
+// tab_jump_flash_lite_preview、chat_20706），直接透传会被当成正式模型暴露给
+// 客户端，既容易误用也会随上游灰度随时消失。
+//
+// 这里不再维护「逐模型白名单」——那样上游每新增一个正式模型都得改代码
+// （历史问题：上游已上 gemini-4-carbon/hydrogen/neon，白名单没跟上就被过滤掉）。
+// 改为按公开命名空间放行：属于 gemini/claude/gpt-oss 家族的新模型自动出现，
+// 再用一组内部代号规则挡掉实验/agent 变体。请求侧的额度与 thinking 约束仍由
+// antigravityModelLimits 决定，与「是否暴露」解耦。
+var exposedModelPrefixes = []string{"gemini-", "claude-", "gpt-oss-"}
 
-// IsExposedModel 判断模型 ID 是否属于对外暴露的白名单。
-func IsExposedModel(modelID string) bool {
-	_, ok := exposedModelIDs[strings.ToLower(strings.TrimSpace(modelID))]
-	return ok
+// isInternalModelID 判断上游返回的模型 ID 是否属于内部/实验代号。
+//
+// 这些名字不是稳定的公开模型：tab_* 是补全模型，chat_<数字> 是编号实验模型，
+// *-agent / *-agent-* 是 IDE/agent 专用变体。
+func isInternalModelID(id string) bool {
+	if strings.HasPrefix(id, "tab_") || strings.HasPrefix(id, "tab-") {
+		return true
+	}
+	if strings.HasPrefix(id, "chat_") || strings.HasPrefix(id, "chat:") {
+		return true
+	}
+	if strings.HasPrefix(id, "agent-") || strings.HasSuffix(id, "-agent") || strings.Contains(id, "-agent-") {
+		return true
+	}
+	return false
 }
 
-// FilterExposedModels 从上游返回的模型表中只保留白名单内的条目。
+// IsExposedModel 判断模型 ID 是否属于对外暴露的公开命名空间。
+func IsExposedModel(modelID string) bool {
+	id := strings.ToLower(strings.TrimSpace(modelID))
+	if id == "" || isInternalModelID(id) {
+		return false
+	}
+	for _, prefix := range exposedModelPrefixes {
+		if strings.HasPrefix(id, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterExposedModels 从上游返回的模型表中只保留对外暴露的条目。
 //
-// 返回的 map 是新 map，不修改入参。上游若返回白名单之外的 ID（内部实验代号），
-// 会被丢弃；白名单里但上游没返回的模型也不会凭空出现。
+// 返回的 map 是新 map，不修改入参。上游返回的公开命名空间新模型会自动保留；
+// 内部实验代号会被丢弃。
 func FilterExposedModels(models map[string]ModelInfo) map[string]ModelInfo {
 	if len(models) == 0 {
 		return models

@@ -57,36 +57,52 @@ func TestQuotaWeightOfKeepsExhaustedBucket(t *testing.T) {
 	}
 }
 
-// TestFilterExposedModelsDropsInternalCodenames 覆盖模型目录交集。
+// TestFilterExposedModelsDropsInternalCodenames 覆盖模型目录的命名空间过滤。
 //
 // 上游 fetchAvailableModels 会把内部实验代号一起返回（例如
-// tab_jump_flash_lite_preview），直接透传会被客户端当成正式模型。
+// tab_jump_flash_lite_preview、chat_20706）；同时上游会不断新增正式模型
+// （例如 gemini-4-carbon/hydrogen/neon），这些必须自动保留，不能依赖硬编码清单。
 func TestFilterExposedModelsDropsInternalCodenames(t *testing.T) {
 	upstream := map[string]engineag.ModelInfo{
 		"claude-sonnet-4-6":                 {DisplayName: "Claude Sonnet 4.6"},
 		"gemini-4-argon-high":               {DisplayName: "Gemini 4 Argon"},
 		"gpt-oss-120b-medium":               {DisplayName: "GPT-OSS 120B"},
+		"gemini-4-carbon-high":              {DisplayName: "Gemini 4 Carbon"},
+		"gemini-4-hydrogen-xhigh":           {DisplayName: "Gemini 4 Hydrogen"},
+		"gemini-4-neon-xhigh":               {DisplayName: "Gemini 4 Neon"},
 		"tab_jump_flash_lite_preview":       {DisplayName: "internal"},
 		"tab_flash_lite_preview":            {DisplayName: "internal"},
+		"chat_20706":                        {DisplayName: "internal"},
+		"gemini-3-flash-agent":              {DisplayName: "internal"},
+		"gemini-pro-agent":                  {DisplayName: "internal"},
 		"gemini-2.5-flash-thinking":         {DisplayName: "Claude/Gemini thinking"},
 		"some-undocumented-experimental-id": {DisplayName: "internal"},
 	}
 
 	got := engineag.FilterExposedModels(upstream)
 
-	for _, keep := range []string{"claude-sonnet-4-6", "gemini-4-argon-high", "gpt-oss-120b-medium"} {
-		if _, ok := got[keep]; !ok {
-			t.Errorf("白名单模型 %q 不应被过滤掉", keep)
+	keep := []string{
+		"claude-sonnet-4-6", "gemini-4-argon-high", "gpt-oss-120b-medium",
+		"gemini-4-carbon-high", "gemini-4-hydrogen-xhigh", "gemini-4-neon-xhigh",
+		"gemini-2.5-flash-thinking",
+	}
+	for _, id := range keep {
+		if _, ok := got[id]; !ok {
+			t.Errorf("公开命名空间模型 %q 不应被过滤掉", id)
 		}
 	}
-	for _, drop := range []string{"tab_jump_flash_lite_preview", "tab_flash_lite_preview", "some-undocumented-experimental-id"} {
-		if _, ok := got[drop]; ok {
-			t.Errorf("内部实验代号 %q 不应对外暴露", drop)
+	drop := []string{
+		"tab_jump_flash_lite_preview", "tab_flash_lite_preview", "chat_20706",
+		"gemini-3-flash-agent", "gemini-pro-agent", "some-undocumented-experimental-id",
+	}
+	for _, id := range drop {
+		if _, ok := got[id]; ok {
+			t.Errorf("内部实验代号 %q 不应对外暴露", id)
 		}
 	}
 
 	// 不得修改入参（调用方还可能在别处用它）。
-	if len(upstream) != 7 {
+	if len(upstream) != 13 {
 		t.Errorf("FilterExposedModels 不应修改入参, got %d entries", len(upstream))
 	}
 }
@@ -104,12 +120,18 @@ func TestFilterExposedModelsEmpty(t *testing.T) {
 // TestIsExposedModelCaseInsensitive 上游模型 ID 大小写不一定稳定。
 func TestIsExposedModelCaseInsensitive(t *testing.T) {
 	if !engineag.IsExposedModel("Claude-Sonnet-4-6") {
-		t.Error("大小写不同的白名单模型应被识别")
+		t.Error("大小写不同的公开模型应被识别")
+	}
+	if !engineag.IsExposedModel("gemini-4-neon-xhigh") {
+		t.Error("上游新增的公开模型应被识别（无需改代码）")
 	}
 	if engineag.IsExposedModel("tab_jump_flash_lite_preview") {
-		t.Error("内部代号不应在白名单内")
+		t.Error("内部代号不应暴露")
+	}
+	if engineag.IsExposedModel("gemini-3-flash-agent") {
+		t.Error("agent 内部变体不应暴露")
 	}
 	if engineag.IsExposedModel("") {
-		t.Error("空 ID 不应在白名单内")
+		t.Error("空 ID 不应暴露")
 	}
 }

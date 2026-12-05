@@ -70,9 +70,15 @@ Cloud Code **拒绝 2.23.0 以下的客户端访问新模型**，所以 UA 版�
   `thinkingConfig`（上游对此直接 400，不会自动纠正）。
 - `max_tokens` 始终保持在 `budget_tokens` 之上，且不越过模型上限。
 
-## 已知取舍
+## 模型目录与已知取舍
 
-- 静态目录只是 `fetchAvailableModels` 不可达时的兜底；上游新增模型后需要同步
-  `models.go` 与 `claude_types.go`，否则新模型的额度上限会落到默认值。
+- **对外模型列表是动态的**：`/v1/models` 与端点刷新直接用上游
+  `fetchAvailableModels` 的并集，只按公开命名空间（`gemini-`/`claude-`/`gpt-oss-`）
+  放行、按内部代号规则（`tab_*`/`chat_*`/`*-agent`）过滤（`FilterExposedModels`）。
+  上游新增正式模型会自动出现，不需要改代码。
+- **静态目录（`models.go` / `claude_types.go`）仍负责请求侧**：per-model 的
+  `maxOutputTokens` 上限、thinking 用 level 还是 budget、以及 reasoning 模型判定
+  （`IsGeminiReasoningModel`）。所以上游新增模型虽会自动展示，但额度上限会落到
+  默认值、thinking 走 budget 分支；需要精确控制时仍要补 `antigravityModelLimits`。
 - 不在本项目实现上游的 reasoning-replay 缓存与 CAQS 签名包装：那部分依赖
   CLIProxyAPI 自身的会话存储，超出插件职责。
