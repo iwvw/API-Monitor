@@ -816,8 +816,9 @@ func (s *Service) attemptClaudeForward(ctx context.Context, w http.ResponseWrite
 
 // FetchModels 用指定账号从上游拉取模型列表。
 //
-// 返回值已按静态目录取交集：上游 fetchAvailableModels 会把内部实验代号
-// （tab_jump_flash_lite_preview 之类）一起返回，直接对外暴露会被误当成正式模型。
+// 返回值先按静态目录取交集（上游 fetchAvailableModels 会把内部实验代号
+// tab_jump_flash_lite_preview 之类一起返回），再把同一底座的思考强度变体
+// （-low/-medium/-high/-xhigh）折叠成一个，避免模型列表被「每个强度一个模型」刷屏。
 func (s *Service) FetchModels(ctx context.Context, email string) (map[string]engineag.ModelInfo, error) {
 	acc := s.findAccount(email)
 	if acc == nil {
@@ -839,7 +840,7 @@ func (s *Service) FetchModels(ctx context.Context, email string) (map[string]eng
 	if err != nil {
 		return nil, err
 	}
-	return engineag.FilterExposedModels(models.Models), nil
+	return engineag.CollapseThinkingVariants(engineag.FilterExposedModels(models.Models)), nil
 }
 
 // QuotaView 是账号配额摘要的归一化展示结构。

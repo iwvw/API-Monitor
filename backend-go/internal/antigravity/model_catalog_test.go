@@ -135,3 +135,55 @@ func TestIsExposedModelCaseInsensitive(t *testing.T) {
 		t.Error("空 ID 不应暴露")
 	}
 }
+
+// TestCollapseThinkingVariants 覆盖「同一底座的思考档位变体折叠成一个」。
+//
+// 上游对同一模型的不同思考强度各发一个 ID，直接列出会让模型列表非常杂乱；
+// 折叠后每个底座只保留档位最高的变体，被隐藏的档位仍可按原 ID 直接调用。
+func TestCollapseThinkingVariants(t *testing.T) {
+	upstream := map[string]engineag.ModelInfo{
+		// 四档：只保留 xhigh。
+		"gemini-4-hydrogen-low":    {},
+		"gemini-4-hydrogen-medium": {},
+		"gemini-4-hydrogen-high":   {},
+		"gemini-4-hydrogen-xhigh":  {},
+		// 三档：只保留 high。
+		"gemini-4-carbon-low":    {},
+		"gemini-4-carbon-medium": {},
+		"gemini-4-carbon-high":   {},
+		// 带 tiered 子族的档位：折叠到 tiered-xhigh。
+		"gemini-4-hydrogen-tiered-high":  {},
+		"gemini-4-hydrogen-tiered-xhigh": {},
+		// 单变体/无档位后缀：原样保留。
+		"gpt-oss-120b-medium":     {},
+		"gemini-4-hydrogen-sonar": {},
+		"gemini-3-flash":          {},
+	}
+
+	got := engineag.CollapseThinkingVariants(upstream)
+
+	keep := []string{
+		"gemini-4-hydrogen-xhigh", "gemini-4-carbon-high", "gemini-4-hydrogen-tiered-xhigh",
+		"gpt-oss-120b-medium", "gemini-4-hydrogen-sonar", "gemini-3-flash",
+	}
+	for _, id := range keep {
+		if _, ok := got[id]; !ok {
+			t.Errorf("折叠后应保留 %q", id)
+		}
+	}
+	drop := []string{
+		"gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high",
+		"gemini-4-carbon-low", "gemini-4-carbon-medium",
+		"gemini-4-hydrogen-tiered-high",
+	}
+	for _, id := range drop {
+		if _, ok := got[id]; ok {
+			t.Errorf("折叠后不应保留 %q", id)
+		}
+	}
+
+	// 不得修改入参。
+	if len(upstream) != 12 {
+		t.Errorf("CollapseThinkingVariants 不应修改入参, got %d entries", len(upstream))
+	}
+}

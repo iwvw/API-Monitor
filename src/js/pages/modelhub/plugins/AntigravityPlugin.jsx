@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Switch, Select, Loader, Input, Dialog, Table, Badge, Toolbar, LayerCard } from '@cloudflare/kumo';
 import { SectionCard, FieldRow, EmptyState, AppTable } from '../../../components/ui/AppPrimitives.jsx';
-import { AntigravityBrand, Plus, Upload, Download, Trash, RefreshCw, Edit, Rocket, TrendingUp, Users } from '../../../components/Icons.jsx';
+import { AntigravityBrand, Plus, Upload, Download, Trash, RefreshCw, Edit, Rocket, TrendingUp, Users, Layers } from '../../../components/Icons.jsx';
 import { toast } from '../../../modules/toast.js';
 import { dialog } from '../../../modules/dialog.js';
 import { getAuthHeaders, formatCompact } from '../utils.js';
@@ -32,6 +32,22 @@ const ANTIGRAVITY_USAGE_MODEL_COLUMNS = [
   { id: 'completion', role: 'count', align: 'center' },
   { id: 'cached', role: 'count', align: 'center' },
 ];
+
+const ANTIGRAVITY_MODEL_COLUMNS = [
+  { id: 'enabled', role: 'control' },
+  { id: 'model', role: 'primary', grow: 1 },
+  { id: 'maxOutput', role: 'meta', align: 'center' },
+  { id: 'thinking', role: 'meta', align: 'center' },
+];
+
+// fmtTokenLimit 把 maxOutputTokens 渲染成 200K / 1M；缺失返回「—」。
+const fmtTokenLimit = n => {
+  const v = Number(n) || 0;
+  if (v <= 0) return '—';
+  if (v >= 1000000 && v % 1000000 === 0) return `${v / 1000000}M`;
+  if (v % 1000 === 0) return `${v / 1000}K`;
+  return String(v);
+};
 
 // 配额标签中文化：上游返回的英文标签映射为中文，未命中时原样返回。
 const QUOTA_LABEL_ZH = {
@@ -121,6 +137,8 @@ export function AntigravityPlugin() {
   const [quota, setQuota] = useState(null);
   const [quotaLoading, setQuotaLoading] = useState(false);
   const [accountsRefreshing, setAccountsRefreshing] = useState(false);
+  const [models, setModels] = useState([]);
+  const [modelsLoading, setModelsLoading] = useState(false);
   const quotaPrevRef = useRef(null); // 上次 remainingFraction 快照，用于检测窗口是否在消耗
   const fileInputRef = useRef(null);
   const settingsSeqRef = useRef(0);
@@ -192,6 +210,20 @@ export function AntigravityPlugin() {
     }
   };
 
+  // loadModels 拉取可用模型列表（上游按账号取并集 + 折叠思考档位）。
+  const loadModels = async () => {
+    setModelsLoading(true);
+    try {
+      const res = await fetch(`${API}/models`, { headers: getAuthHeaders() });
+      const data = await res.json();
+      if (res.ok && data?.success) setModels(data.models || []);
+    } catch {
+      /* 保留上一次列表 */
+    } finally {
+      setModelsLoading(false);
+    }
+  };
+
   const loadUsage = async () => {
     try {
       const res = await fetch(`${API}/usage?days=${usageDays}`, { headers: getAuthHeaders() });
@@ -233,6 +265,7 @@ export function AntigravityPlugin() {
   useEffect(() => {
     loadAccounts();
     loadLink();
+    loadModels();
     loadUsage();
   }, []);
 
@@ -434,6 +467,36 @@ export function AntigravityPlugin() {
     window.open(`${API}/accounts/export`, '_blank');
   };
 
+  const toggleModel = async (model, enabled) => {
+    try {
+      const res = await fetch(`${API}/models/toggle/${encodeURIComponent(model.id)}`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ enabled }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) throw new Error(data?.error || '操作失败');
+      setModels(prev => prev.map(m => (m.id === model.id ? { ...m, enabled } : m)));
+    } catch (e) {
+      toast.error(e.message);
+    }
+  };
+
+  const toggleAllModels = async enabled => {
+    try {
+      const res = await fetch(`${API}/models/toggle-batch`, {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ enabled, models: models.map(m => m.id) }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.success) throw new Error(data?.error || '操作失败');
+      setModels(prev => prev.map(m => ({ ...m, enabled })));
+    } catch (e) {
+      toast.error(e.message);
+    }
+  };
+
   const linkPlugin = async action => {
     setLinkBusy(true);
     try {
@@ -446,6 +509,7 @@ export function AntigravityPlugin() {
       if (!res.ok || !data?.success) throw new Error(data?.error || (action === 'link' ? '接入失败' : '断开失败'));
       setLinkState(data);
       toast.success(action === 'link' ? '已接入模型网关端点列表' : '已从端点列表移除');
+      await loadModels();
     } catch (e) {
       toast.error(e.message);
     } finally {
@@ -475,6 +539,7 @@ export function AntigravityPlugin() {
   }
 
   const authorized = !!status?.authorized;
+  const allModelsEnabled = models.length > 0 && models.every(m => m.enabled);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -899,6 +964,89 @@ export function AntigravityPlugin() {
                 action={authorized ? (
                   <Button size="sm" variant="secondary" disabled={quotaLoading} onClick={loadQuota}>
                     <RefreshCw className={`h-3 w-3 ${quotaLoading ? 'animate-spin' : ''}`} /> 刷新配额
+                  </Button>
+                ) : undefined}
+              />
+            </div>
+          )}
+        </SectionCard>
+
+        <SectionCard
+          title="模型"
+          icon={<Layers className="h-4 w-4 text-brand" />}
+          bodyPadding="none"
+          actions={
+            <Button size="sm" variant="outline" disabled={modelsLoading || !authorized} onClick={loadModels}>
+              <RefreshCw className={`h-3 w-3 ${modelsLoading ? 'animate-spin' : ''}`} /> 刷新
+            </Button>
+          }
+        >
+          {models.length ? (
+            <div className="overflow-x-auto">
+              <AppTable tableId="antigravity-models" columns={ANTIGRAVITY_MODEL_COLUMNS} className="w-full min-w-[32rem] text-xs">
+                <Table.Header variant="compact">
+                  <Table.Row className="h-8">
+                    <Table.Head className="!px-2 !py-1.5 text-center">
+                      <div className="flex justify-center">
+                        <Switch
+                          size="sm"
+                          checked={allModelsEnabled}
+                          onCheckedChange={toggleAllModels}
+                          title={allModelsEnabled ? '全部停用' : '全部启用'}
+                          aria-label="全选模型"
+                        />
+                      </div>
+                    </Table.Head>
+                    <Table.Head className="!px-2.5 !py-1.5">模型</Table.Head>
+                    <Table.Head className="!px-2 !py-1.5 text-center">最大输出</Table.Head>
+                    <Table.Head className="!px-2 !py-1.5 text-center">思考</Table.Head>
+                  </Table.Row>
+                </Table.Header>
+                <Table.Body>
+                  {models.map(m => (
+                    <Table.Row key={m.id} className="h-9">
+                      <Table.Cell className="!px-2 !py-1.5 text-center">
+                        <div className="flex justify-center">
+                          <Switch
+                            size="sm"
+                            checked={!!m.enabled}
+                            onCheckedChange={v => toggleModel(m, v)}
+                            title={m.enabled ? '停用该模型' : '启用该模型'}
+                            aria-label={`${m.enabled ? '停用' : '启用'} ${m.id}`}
+                          />
+                        </div>
+                      </Table.Cell>
+                      <Table.Cell className="!px-2.5 !py-1.5">
+                        <div className="min-w-0">
+                          <div className="truncate font-mono text-kumo-strong" title={m.id}>{m.id}</div>
+                          {m.displayName && m.displayName !== m.id ? (
+                            <div className="truncate text-kumo-subtle" title={m.displayName}>{m.displayName}</div>
+                          ) : null}
+                        </div>
+                      </Table.Cell>
+                      <Table.Cell className="!px-2 !py-1.5 text-center tabular-nums text-kumo-subtle">
+                        {fmtTokenLimit(m.maxOutputTokens)}
+                      </Table.Cell>
+                      <Table.Cell className="!px-2 !py-1.5 text-center">
+                        {m.supportsThinking ? (
+                          <Badge variant="info" className="text-xs">支持</Badge>
+                        ) : (
+                          <span className="text-kumo-subtle">—</span>
+                        )}
+                      </Table.Cell>
+                    </Table.Row>
+                  ))}
+                </Table.Body>
+              </AppTable>
+            </div>
+          ) : (
+            <div className="p-4">
+              <EmptyState
+                title={authorized ? '暂无模型' : '未授权'}
+                description={authorized ? '点击刷新从上游拉取可用模型目录。' : '添加并授权账号后显示可用模型。'}
+                action={authorized ? (
+                  <Button size="sm" variant="secondary" disabled={modelsLoading} onClick={loadModels}>
+                    <RefreshCw className={`h-3 w-3 ${modelsLoading ? 'animate-spin' : ''}`} /> 刷新模型
                   </Button>
                 ) : undefined}
               />

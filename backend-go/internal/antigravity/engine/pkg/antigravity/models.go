@@ -229,6 +229,76 @@ func FilterExposedModels(models map[string]ModelInfo) map[string]ModelInfo {
 	return filtered
 }
 
+// thinkingLevelSuffixes 是「思考强度编码在模型名后缀」的档位，按从高到低排列。
+//
+// 上游会为同一模型的不同思考强度各发一个 ID（如 gemini-4-hydrogen-low/medium/high/xhigh），
+// 直接列出会让模型列表非常杂乱。
+var thinkingLevelSuffixes = []string{"-xhigh", "-high", "-medium", "-low"}
+
+// splitThinkingLevel 把以思考档位后缀结尾的模型 ID 拆成 (base, suffix)。
+// 不发以任何档位后缀结尾时 ok=false。
+func splitThinkingLevel(id string) (base, suffix string, ok bool) {
+	lower := strings.ToLower(strings.TrimSpace(id))
+	for _, s := range thinkingLevelSuffixes {
+		if strings.HasSuffix(lower, s) && len(lower) > len(s) {
+			return lower[:len(lower)-len(s)], s, true
+		}
+	}
+	return "", "", false
+}
+
+// thinkingLevelRank 返回档位高低排名（越小越高），未识别返回最大。
+func thinkingLevelRank(suffix string) int {
+	for i, s := range thinkingLevelSuffixes {
+		if s == suffix {
+			return i
+		}
+	}
+	return len(thinkingLevelSuffixes)
+}
+
+// CollapseThinkingVariants 把同一底座的多个思考强度变体折叠成一个条目。
+//
+// 规则：只有当某个底座确实存在多个档位变体时才折叠（只保留档位最高的那个），
+// 否则保持原名。例如 gemini-4-hydrogen-{low,medium,high,xhigh} 折叠为
+// gemini-4-hydrogen-xhigh；而 gpt-oss-120b-medium 虽以 -medium 结尾但没有兄弟
+// 变体，原样保留。被隐藏的档位仍可按原 ID 直接调用（中继不做白名单拦截），
+// 只是不再出现在模型列表里，避免列表被「每个强度一个模型」刷屏。
+func CollapseThinkingVariants(models map[string]ModelInfo) map[string]ModelInfo {
+	if len(models) == 0 {
+		return models
+	}
+	// base -> 该底座最长的档位后缀排名（越小越高），用 rank 选代表。
+	bestRankByBase := map[string]int{}
+	multiByBase := map[string]int{}
+	for id := range models {
+		base, suffix, ok := splitThinkingLevel(id)
+		if !ok {
+			continue
+		}
+		multiByBase[base]++
+		rank := thinkingLevelRank(suffix)
+		if cur, seen := bestRankByBase[base]; !seen || rank < cur {
+			bestRankByBase[base] = rank
+		}
+	}
+
+	collapsed := make(map[string]ModelInfo, len(models))
+	for id, info := range models {
+		base, suffix, ok := splitThinkingLevel(id)
+		// 单变体（或非档位后缀）原样保留。
+		if !ok || multiByBase[base] < 2 {
+			collapsed[id] = info
+			continue
+		}
+		// 多变体：只保留档位最高的变体。
+		if thinkingLevelRank(suffix) == bestRankByBase[base] {
+			collapsed[id] = info
+		}
+	}
+	return collapsed
+}
+
 // MaxCompletionTokensFor 返回模型允许的最大输出 tokens。
 // 未知模型回落到历史默认值，避免改变既有行为。
 func MaxCompletionTokensFor(modelID string) int {
