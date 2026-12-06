@@ -966,81 +966,63 @@ export default function ServerModals(props) {
                 <SkeletonLine className="h-4 w-2/3 mx-auto" />
               </div>
             ) : agentModalData ? (
-              <div className="flex min-w-0 flex-col gap-4">
-                <div className="flex min-w-0 flex-col gap-3">
-                  <div className="font-semibold text-kumo-subtle">安装命令</div>
-                  {[
-                    { os: 'linux', label: 'Linux' },
-                    { os: 'macos', label: 'macOS' },
-                    { os: 'win', label: 'Windows' },
-                  ].map(({ os, label }) => (
-                    <div
-                      key={os}
-                      className="flex min-w-0 flex-col gap-2 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3"
-                    >
-                      <div className="text-xs font-semibold text-kumo-strong">{label}</div>
-                      <ClipboardText
-                        size="sm"
-                        text={getAgentInstallCommand(os)}
-                        className="w-full"
-                        tooltip={{ text: '复制', copiedText: 'Agent 安装命令已复制', side: 'top' }}
-                        labels={{ copyAction: `复制 ${label} Agent 安装命令` }}
-                      />
-                    </div>
-                  ))}
-                  <div className="flex min-w-0 flex-col gap-2 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-xs font-semibold text-kumo-strong">手动安装</div>
-                      <div className="flex flex-wrap shrink-0 items-center gap-2">
-                        <LinkButton
+              <div className="flex min-w-0 flex-col gap-3">
+                {/* 一键安装命令统一收进一张卡片，减少重复外框并压缩垂直高度 */}
+                <div className="flex min-w-0 flex-col gap-2.5 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3">
+                  <div className="text-xs font-semibold text-kumo-strong">一键安装命令</div>
+                  <div className="grid min-w-0 gap-2.5">
+                    {[
+                      { os: 'linux', label: 'Linux' },
+                      { os: 'macos', label: 'macOS' },
+                      { os: 'win', label: 'Windows' },
+                    ].map(({ os, label }) => (
+                      <div key={os} className="flex min-w-0 flex-col gap-1">
+                        <div className="text-[11px] font-medium text-kumo-subtle">{label}</div>
+                        <ClipboardText
                           size="sm"
-                          variant="secondary"
-                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-linux-amd64`}
-                          target="_blank"
-                          rel="noreferrer"
-                          external
-                          icon={<Download className="h-3.5 w-3.5" />}
-                        >
-                          下载 Linux x64 Agent
-                        </LinkButton>
-                        <LinkButton
-                          size="sm"
-                          variant="secondary"
-                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-darwin-arm64`}
-                          target="_blank"
-                          rel="noreferrer"
-                          external
-                          icon={<Download className="h-3.5 w-3.5" />}
-                        >
-                          下载 macOS arm64 Agent
-                        </LinkButton>
-                        <LinkButton
-                          size="sm"
-                          variant="secondary"
-                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-darwin-amd64`}
-                          target="_blank"
-                          rel="noreferrer"
-                          external
-                          icon={<Download className="h-3.5 w-3.5" />}
-                        >
-                          下载 macOS x64 Agent
-                        </LinkButton>
-                        <LinkButton
-                          size="sm"
-                          variant="secondary"
-                          href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/agent-windows-amd64.exe`}
-                          target="_blank"
-                          rel="noreferrer"
-                          external
-                          icon={<Download className="h-3.5 w-3.5" />}
-                        >
-                          下载 Windows x64 Agent
-                        </LinkButton>
+                          text={getAgentInstallCommand(os)}
+                          className="w-full"
+                          tooltip={{ text: '复制', copiedText: 'Agent 安装命令已复制', side: 'top' }}
+                          labels={{ copyAction: `复制 ${label} Agent 安装命令` }}
+                        />
                       </div>
-                    </div>
-                    {agentModalData.agentKey && (
-                      <>
-                        <div className="text-[10px] text-kumo-subtle">Linux</div>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 手动安装：标题与下载按钮分上下行，按钮用响应式网格对齐，避免挤压标题 */}
+                <div className="flex min-w-0 flex-col gap-3 rounded-md border border-kumo-line bg-kumo-recessed/25 p-3">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <div className="text-xs font-semibold text-kumo-strong">手动安装</div>
+                    <div className="text-[11px] text-kumo-subtle">下载对应架构二进制后在目标主机执行安装</div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {[
+                      { file: 'agent-linux-amd64', label: 'Linux x64' },
+                      { file: 'agent-linux-arm64', label: 'Linux arm64' },
+                      { file: 'agent-darwin-arm64', label: 'macOS arm64' },
+                      { file: 'agent-darwin-amd64', label: 'macOS x64' },
+                      { file: 'agent-windows-amd64.exe', label: 'Windows x64' },
+                    ].map(({ file, label }) => (
+                      <LinkButton
+                        key={file}
+                        size="sm"
+                        variant="secondary"
+                        className="w-full justify-start"
+                        href={`${agentModalData.agentDownloadUrl || `${getAgentBaseApiUrl() || agentModalData.apiUrl}/agent`}/${file}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        external
+                        icon={<Download className="h-3.5 w-3.5 shrink-0" />}
+                      >
+                        {label}
+                      </LinkButton>
+                    ))}
+                  </div>
+                  {agentModalData.agentKey && (
+                    <div className="grid min-w-0 gap-2.5 border-t border-kumo-line pt-2.5">
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <div className="text-[11px] font-medium text-kumo-subtle">Linux / macOS</div>
                         <ClipboardText
                           size="sm"
                           text={`chmod +x agent-linux-amd64 && ./agent-linux-amd64 service install --url ${getAgentBaseApiUrl()} --key ${agentModalData.agentKey}`}
@@ -1048,7 +1030,9 @@ export default function ServerModals(props) {
                           tooltip={{ text: '复制', copiedText: '手动安装命令已复制', side: 'top' }}
                           labels={{ copyAction: '复制 Linux 手动安装命令' }}
                         />
-                        <div className="text-[10px] text-kumo-subtle">Windows PowerShell</div>
+                      </div>
+                      <div className="flex min-w-0 flex-col gap-1">
+                        <div className="text-[11px] font-medium text-kumo-subtle">Windows PowerShell</div>
                         <ClipboardText
                           size="sm"
                           text={`.\\agent-windows-amd64.exe service install --url ${getAgentBaseApiUrl()} --key ${agentModalData.agentKey}`}
@@ -1056,9 +1040,9 @@ export default function ServerModals(props) {
                           tooltip={{ text: '复制', copiedText: '手动安装命令已复制', side: 'top' }}
                           labels={{ copyAction: '复制 Windows 手动安装命令' }}
                         />
-                      </>
-                    )}
-                  </div>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {agentInstallLog && (
@@ -1084,7 +1068,7 @@ export default function ServerModals(props) {
               <div className="py-8 text-center text-xs text-kumo-subtle">未加载 Agent 数据</div>
             )}
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-3">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-kumo-line pt-3">
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
