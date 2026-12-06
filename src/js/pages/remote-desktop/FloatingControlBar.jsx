@@ -1,5 +1,4 @@
 import React from 'react';
-import { Badge } from '@cloudflare/kumo/components/badge';
 import { Button } from '@cloudflare/kumo/components/button';
 import { Popover } from '@cloudflare/kumo/components/popover';
 import {
@@ -86,6 +85,16 @@ export default function FloatingControlBar({
     <div className="grid gap-3">
       <div className="grid gap-1">
         <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">连接</div>
+        <div className="flex items-center gap-1.5 px-1 text-[11px] text-kumo-subtle">
+          <span className={`inline-block h-2 w-2 rounded-full ${dotClass}`} />
+          <span>{stateLabel(state)}</span>
+        </div>
+        <div className="px-1 text-[11px] text-kumo-subtle">
+          延迟：{stats.rtt ? `${stats.rtt}ms` : '--'}
+          {stats.fps > 0 ? ` · ${stats.fps.toFixed(0)} FPS` : ''}
+          {stats.bitrate > 0 ? ` · ${(stats.bitrate / 1_000_000).toFixed(1)} Mbps` : ''}
+          {stats.loss > 0.5 ? ` · 丢包 ${stats.loss.toFixed(1)}%` : ''}
+        </div>
         <Button size="sm" variant={controlEnabled ? 'primary' : 'secondary'} className="w-full justify-start" onClick={onToggleControl}>
           {controlEnabled ? (controlAcknowledged ? '控制通道正常' : '控制已开启') : '仅观看'}
         </Button>
@@ -236,34 +245,27 @@ export default function FloatingControlBar({
           onMouseEnter={onToolbarEnter}
           onMouseLeave={onToolbarLeave}
         >
-          <div className="flex min-w-0 items-center gap-1.5 pr-1">
+          <div className="flex min-w-0 items-center gap-2 pr-1">
             <DesktopDisplay className="h-4 w-4 shrink-0 text-brand" />
-            <span className="max-w-36 truncate text-xs font-semibold text-kumo-strong sm:max-w-48">
+            <span className="max-w-40 truncate text-xs font-semibold text-kumo-strong sm:max-w-52">
               {serverName || 'Windows 远程桌面'}
             </span>
-            <Badge
-              variant={state === 'connected' ? 'success' : state === 'error' || state === 'failed' ? 'error' : 'neutral'}
-              appearance="dot"
-            >
-              {stateLabel(state)}
-            </Badge>
+            <span
+              className={`inline-block h-2 w-2 shrink-0 rounded-full ${dotClass}`}
+              role="img"
+              title={stateLabel(state)}
+              aria-label={stateLabel(state)}
+            />
           </div>
-
-          <span className="hidden items-center gap-1.5 border-l border-kumo-line pl-2 text-[11px] text-kumo-subtle md:flex">
-            <span className={`inline-block h-1.5 w-1.5 rounded-full ${dotClass}`} />
-            <span>{stats.rtt ? `${stats.rtt}ms` : '--'}</span>
-            {stats.fps > 0 && <span>· {stats.fps.toFixed(0)} FPS</span>}
-            {stats.bitrate > 0 && <span>· {(stats.bitrate / 1_000_000).toFixed(1)} Mbps</span>}
-            {stats.loss > 0.5 && <span className="text-kumo-warning">· 丢包 {stats.loss.toFixed(1)}%</span>}
-          </span>
 
           <div className="flex shrink-0 items-center gap-1 border-l border-kumo-line pl-1.5">
             <Popover open={shortcutMenuOpen} onOpenChange={onShortcutMenuOpenChange}>
               <Popover.Trigger
                 render={(
                   <Button
-                    size="xs"
+                    size="sm"
                     variant="secondary"
+                    className="h-7"
                     title="发送系统快捷键（Win / Alt+Tab / 任务管理器等）"
                     aria-label="发送系统快捷键"
                   >
@@ -297,10 +299,11 @@ export default function FloatingControlBar({
             </Popover>
 
             <Button
-              size="xs"
+              size="sm"
               shape="square"
               variant="secondary"
-              icon={<ClipboardText className="h-3.5 w-3.5" />}
+              className="h-7 w-7"
+              icon={<ClipboardText className="h-4 w-4" />}
               title="发送本地剪贴板文本到远程"
               aria-label="发送本地剪贴板"
               onClick={onSendLocalClipboard}
@@ -308,10 +311,11 @@ export default function FloatingControlBar({
 
             {isFullscreen && keyboardLockSupported && (
               <Button
-                size="xs"
+                size="sm"
                 shape="square"
                 variant={keyboardLocked ? 'primary' : 'secondary'}
-                icon={<Lock className="h-3.5 w-3.5" />}
+                className="h-7 w-7"
+                icon={<Lock className="h-4 w-4" />}
                 title={keyboardLocked ? '已锁定系统快捷键（长按 Esc 退出全屏），点击释放' : '锁定系统快捷键（Alt+Tab / Win / Ctrl+W）'}
                 aria-label={keyboardLocked ? '释放系统快捷键锁定' : '锁定系统快捷键'}
                 onClick={onToggleKeyboardLock}
@@ -322,10 +326,11 @@ export default function FloatingControlBar({
               <Popover.Trigger
                 render={(
                   <Button
-                    size="xs"
+                    size="sm"
                     shape="square"
                     variant="secondary"
-                    icon={<Sliders className="h-3.5 w-3.5" />}
+                    className="h-7 w-7"
+                    icon={<Sliders className="h-4 w-4" />}
                     title="控制中心（画质 / 帧率 / 显示器 / 输入设置）"
                     aria-label="控制中心"
                   />
@@ -344,30 +349,33 @@ export default function FloatingControlBar({
             </Popover>
 
             <Button
-              size="xs"
+              size="sm"
               shape="square"
               variant={toolbarPinned ? 'primary' : 'secondary'}
-              icon={<Pin className="h-3.5 w-3.5" />}
+              className="h-7 w-7"
+              icon={<Pin className="h-4 w-4" />}
               title={toolbarPinned ? '取消固定（鼠标离开自动收起）' : '固定控制栏'}
               aria-label={toolbarPinned ? '取消固定控制栏' : '固定控制栏'}
               onClick={onToggleToolbarPin}
             />
 
             <Button
-              size="xs"
+              size="sm"
               shape="square"
               variant={isFullscreen ? 'primary' : 'secondary'}
-              icon={<Maximize2 className="h-3.5 w-3.5" />}
+              className="h-7 w-7"
+              icon={<Maximize2 className="h-4 w-4" />}
               title={isFullscreen ? '退出全屏' : '全屏'}
               aria-label={isFullscreen ? '退出全屏' : '全屏'}
               onClick={onToggleFullscreen}
             />
 
             <Button
-              size="xs"
+              size="sm"
               shape="square"
               variant="secondary"
-              icon={<X className="h-3.5 w-3.5" />}
+              className="h-7 w-7"
+              icon={<X className="h-4 w-4" />}
               title="关闭远程桌面"
               aria-label="关闭"
               onClick={onCloseDesktop}
