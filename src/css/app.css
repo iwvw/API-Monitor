@@ -2586,6 +2586,11 @@ table[data-app-table-id="endpoint-models"] tr:last-child td {
   border-bottom: 1px solid var(--color-kumo-fill);
 }
 
+/* 端点列表末行保留分隔线，与右侧模型映射表保持一致。 */
+table[data-app-table-id="endpoints-list"] tr:last-child td {
+  border-bottom: 1px solid var(--color-kumo-fill);
+}
+
 table[data-app-table-id^="docker-"] tr:last-child td {
   border-bottom: 1px solid var(--color-kumo-fill);
 }
