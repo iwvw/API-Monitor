@@ -15,7 +15,7 @@ func TestRemoteDesktopManagerLongPollReceivesAgentSignal(t *testing.T) {
 	session := manager.create("windows-1", struct{}{})
 	result := make(chan []remoteDesktopSignal, 1)
 	go func() {
-		signals, _, ok := manager.waitSignals(session.ID, 0, time.Second)
+		signals, _, ok := manager.waitSignals(context.Background(), session.ID, 0, time.Second)
 		if !ok {
 			result <- nil
 			return
@@ -241,7 +241,7 @@ func TestRemoteDesktopRemoveWakesLongPoll(t *testing.T) {
 	session := manager.create("windows-1", struct{}{})
 	done := make(chan bool, 1)
 	go func() {
-		_, _, ok := manager.waitSignals(session.ID, 0, 20*time.Second)
+		_, _, ok := manager.waitSignals(context.Background(), session.ID, 0, 20*time.Second)
 		done <- ok
 	}()
 	time.Sleep(20 * time.Millisecond)
@@ -343,5 +343,41 @@ func TestRemoteDesktopNatConfigWithoutStore(t *testing.T) {
 	service := &Service{}
 	if ips, kind, ok := service.remoteDesktopNatConfig(context.Background(), "windows-1"); ok || ips != nil || kind != "" {
 		t.Fatalf("expected no config without store, got %#v %q %v", ips, kind, ok)
+	}
+}
+
+func TestRemoteDesktopWaitSignalsHonorsContextCancellation(t *testing.T) {
+	manager := newRemoteDesktopManager()
+	session := manager.create("windows-1", struct{}{})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		manager.waitSignals(ctx, session.ID, 0, 20*time.Second)
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("waitSignals must return promptly when client request context is canceled")
+	}
+}
+
+func TestRemoteDesktopICEServersFromEnv(t *testing.T) {
+	t.Setenv("REMOTE_DESKTOP_ICE_SERVERS", "")
+	if got := remoteDesktopICEServers(); len(got) != 1 || len(got[0].URLs) != 2 {
+		t.Fatalf("default ICE servers = %#v", got)
+	}
+
+	t.Setenv("REMOTE_DESKTOP_ICE_SERVERS", `[{"urls":["turn:turn.example.com:3478"],"username":"u","credential":"p"}]`)
+	got := remoteDesktopICEServers()
+	if len(got) != 1 || got[0].URLs[0] != "turn:turn.example.com:3478" || got[0].Username != "u" || got[0].Credential != "p" {
+		t.Fatalf("custom ICE servers = %#v", got)
+	}
+
+	t.Setenv("REMOTE_DESKTOP_ICE_SERVERS", "invalid-json")
+	if fallback := remoteDesktopICEServers(); len(fallback) != 1 || len(fallback[0].URLs) != 2 {
+		t.Fatalf("invalid env should fall back to default ICE servers, got %#v", fallback)
 	}
 }

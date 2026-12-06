@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -180,7 +181,7 @@ func (m *remoteDesktopManager) setState(id, serverID, state string) bool {
 	return true
 }
 
-func (m *remoteDesktopManager) waitSignals(id string, since int64, wait time.Duration) ([]remoteDesktopSignal, string, bool) {
+func (m *remoteDesktopManager) waitSignals(ctx context.Context, id string, since int64, wait time.Duration) ([]remoteDesktopSignal, string, bool) {
 	signals, state, ok := m.signals(id, since)
 	if !ok || len(signals) > 0 || wait <= 0 {
 		return signals, state, ok
@@ -195,9 +196,13 @@ func (m *remoteDesktopManager) waitSignals(id string, since int64, wait time.Dur
 	if !ok {
 		return nil, "", false
 	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
+	case <-ctx.Done():
+		return nil, "", true
 	case <-notify:
-	case <-time.After(wait):
+	case <-timer.C:
 	}
 	return m.signals(id, since)
 }
@@ -374,12 +379,11 @@ func (s *Service) createRemoteDesktopSession(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	session := s.remoteDesktop.create(req.ServerID, agentConn.Socket)
+	iceServers := remoteDesktopICEServers()
 	startPayload := map[string]interface{}{
-		"session_id": session.ID,
-		"offer":      json.RawMessage(req.Offer),
-		"ice_servers": []map[string]interface{}{
-			{"urls": []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
-		},
+		"session_id":  session.ID,
+		"offer":       json.RawMessage(req.Offer),
+		"ice_servers": iceServers,
 	}
 	// 面板在建会话时一并下发初始视频档位（画质档 + 帧率档），使首帧就按用户
 	// 选定参数编码。缺省时不下发字段，Agent 回落到自身默认档。
@@ -399,10 +403,11 @@ func (s *Service) createRemoteDesktopSession(w http.ResponseWriter, r *http.Requ
 	}
 	applog.Info(r.Context(), "serveragent", "remote desktop session created", "server_id", req.ServerID, "session_id", session.ID, "remote_addr", r.RemoteAddr)
 	response.OK(w, map[string]interface{}{
-		"sessionId": session.ID,
-		"serverId":  session.ServerID,
-		"state":     session.State,
-		"expiresAt": session.ExpiresAt.UnixMilli(),
+		"sessionId":  session.ID,
+		"serverId":   session.ServerID,
+		"state":      session.State,
+		"expiresAt":  session.ExpiresAt.UnixMilli(),
+		"iceServers": iceServers,
 	})
 }
 
@@ -437,7 +442,10 @@ func (s *Service) getRemoteDesktopSignals(w http.ResponseWriter, r *http.Request
 	if waitMillis > 20000 {
 		waitMillis = 20000
 	}
-	signals, state, ok := s.remoteDesktop.waitSignals(id, since, time.Duration(waitMillis)*time.Millisecond)
+	signals, state, ok := s.remoteDesktop.waitSignals(r.Context(), id, since, time.Duration(waitMillis)*time.Millisecond)
+	if r.Context().Err() != nil {
+		return
+	}
 	if !ok {
 		// 会话已被同一主机的新会话接管：给出明确的 409 + reason，前端据此停止
 		// 轮询并提示「已被其他页签接管」，而不是当成终态错误要求用户刷新。
@@ -554,6 +562,53 @@ func splitRemoteDesktopNatIPs(raw string) []string {
 		if trimmed := strings.TrimSpace(field); trimmed != "" {
 			out = append(out, trimmed)
 		}
+	}
+	return out
+}
+
+type remoteDesktopICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+func defaultRemoteDesktopICEServers() []remoteDesktopICEServer {
+	return []remoteDesktopICEServer{
+		{URLs: []string{"stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"}},
+	}
+}
+
+// remoteDesktopICEServers 从 REMOTE_DESKTOP_ICE_SERVERS（标准 RTCIceServer JSON 数组）
+// 读取自定义 STUN/TURN 列表；未配置或非法时回落到默认公网 STUN，确保前端与 Agent
+// 始终使用同一份 ICE 配置。
+func remoteDesktopICEServers() []remoteDesktopICEServer {
+	raw := strings.TrimSpace(os.Getenv("REMOTE_DESKTOP_ICE_SERVERS"))
+	if raw == "" {
+		return defaultRemoteDesktopICEServers()
+	}
+	var parsed []remoteDesktopICEServer
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return defaultRemoteDesktopICEServers()
+	}
+	out := make([]remoteDesktopICEServer, 0, len(parsed))
+	for _, item := range parsed {
+		urls := make([]string, 0, len(item.URLs))
+		for _, u := range item.URLs {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				urls = append(urls, trimmed)
+			}
+		}
+		if len(urls) == 0 {
+			continue
+		}
+		out = append(out, remoteDesktopICEServer{
+			URLs:       urls,
+			Username:   strings.TrimSpace(item.Username),
+			Credential: strings.TrimSpace(item.Credential),
+		})
+	}
+	if len(out) == 0 {
+		return defaultRemoteDesktopICEServers()
 	}
 	return out
 }

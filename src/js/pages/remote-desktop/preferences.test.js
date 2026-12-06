@@ -23,15 +23,22 @@ describe('remote desktop preferences', () => {
       preset: DEFAULT_DESKTOP_PRESET,
       fps: DEFAULT_DESKTOP_FPS,
       touchMode: 'trackpad',
+      toolbarPinned: false,
     });
   });
 
-  it('round-trips the selected preset, fps and touch mode', () => {
-    writeDesktopPreferences({ preset: 'ultra', fps: 60, touchMode: 'direct' });
-    expect(readDesktopPreferences()).toEqual({ preset: 'ultra', fps: 60, touchMode: 'direct' });
-    // 省略 touchMode 时保持默认，而不是写入 undefined。
+  it('round-trips the selected preset, fps, touch mode and toolbar pin state', () => {
+    writeDesktopPreferences({ preset: 'ultra', fps: 60, touchMode: 'direct', toolbarPinned: true });
+    expect(readDesktopPreferences()).toEqual({
+      preset: 'ultra',
+      fps: 60,
+      touchMode: 'direct',
+      toolbarPinned: true,
+    });
+    // 省略可选字段时保持默认，而不是写入 undefined。
     writeDesktopPreferences({ preset: 'sharp', fps: 30 });
     expect(readDesktopPreferences().touchMode).toBe('trackpad');
+    expect(readDesktopPreferences().toolbarPinned).toBe(false);
   });
 
   it('sanitises unknown or corrupt stored values instead of passing them through', () => {
@@ -39,6 +46,7 @@ describe('remote desktop preferences', () => {
       preset: DEFAULT_DESKTOP_PRESET,
       fps: DEFAULT_DESKTOP_FPS,
       touchMode: 'trackpad',
+      toolbarPinned: false,
     };
     // 旧版本删除过的档位 / 非法帧率必须回落，不能把 undefined 透传给编码器。
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ preset: 'removed-tier', fps: 144 }));
@@ -60,6 +68,7 @@ describe('remote desktop preferences', () => {
       preset: DEFAULT_DESKTOP_PRESET,
       fps: DEFAULT_DESKTOP_FPS,
       touchMode: 'trackpad',
+      toolbarPinned: false,
     };
     // 隐私模式下 getItem/setItem 会抛错，偏好读写不得影响远程桌面主流程。
     vi.stubGlobal('window', {

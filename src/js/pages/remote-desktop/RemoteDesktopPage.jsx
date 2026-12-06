@@ -1,13 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Badge } from '@cloudflare/kumo/components/badge';
 import { Button } from '@cloudflare/kumo/components/button';
-import { Popover } from '@cloudflare/kumo/components/popover';
-import { DesktopDisplay, Maximize2, Menu, RefreshCw, X } from '../../components/Icons.jsx';
+import { DesktopDisplay, RefreshCw, X } from '../../components/Icons.jsx';
 import {
-  DESKTOP_FPS_OPTIONS,
-  DESKTOP_QUALITY_PRESETS,
-  DEFAULT_DESKTOP_FPS,
-  DEFAULT_DESKTOP_PRESET,
   TOUCH_LONG_PRESS_MS,
   TOUCH_PINCH_SLOP,
   TOUCH_SCROLL_SLOP,
@@ -27,6 +21,12 @@ import {
   trackpadPixelDelta,
 } from '../../modules/remoteDesktopTouch.js';
 import { ICE_SERVERS, SIGNAL_POLL_MS } from './constants.js';
+import FloatingControlBar from './FloatingControlBar.jsx';
+import {
+  accumulateWheelDelta,
+  buildShortcutKeyEvents,
+  isInteractiveTarget,
+} from './inputHelpers.js';
 import { readDesktopPreferences, writeDesktopPreferences } from './preferences.js';
 import {
   apiRequest,
@@ -36,19 +36,50 @@ import {
   stateLabel,
 } from './utils.js';
 
+const KEYBOARD_LOCK_KEYS = [
+  'Escape',
+  'Tab',
+  'MetaLeft',
+  'MetaRight',
+  'AltLeft',
+  'AltRight',
+  'KeyW',
+  'KeyT',
+  'KeyN',
+  'KeyR',
+  'F11',
+];
+
+const TOOLBAR_AUTO_HIDE_MS = 2200;
+const NOTICE_AUTO_HIDE_MS = 2600;
+
 export default function RemoteDesktopPage() {
   const serverId = useMemo(serverIdFromPath, []);
   const [serverName, setServerName] = useState(serverId);
   const [state, setState] = useState('initializing');
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [videoReady, setVideoReady] = useState(false);
   const [fillMode, setFillMode] = useState('contain');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [keyboardLocked, setKeyboardLocked] = useState(false);
+  const keyboardLockSupported = useMemo(
+    () => typeof navigator !== 'undefined' && typeof navigator.keyboard?.lock === 'function',
+    [],
+  );
   const [viewTransform, setViewTransform] = useState({ scale: 1, x: 0, y: 0 });
   const [controlEnabled, setControlEnabled] = useState(true);
-  // 画质档、帧率与触摸模式从本地偏好恢复：刷新/重连后保持用户选择，而不是
-  // 重置回默认。必须在任何用到 desktopPreferences 的 useState 之前求值。
+  // 画质档、帧率、触摸模式与悬浮栏固定状态从本地偏好恢复：刷新/重连后保持用户选择。
+  // 必须在任何用到 desktopPreferences 的 useState 之前求值。
   const desktopPreferences = useMemo(readDesktopPreferences, []);
+  const [toolbarPinned, setToolbarPinned] = useState(desktopPreferences.toolbarPinned);
+  const toolbarPinnedRef = useRef(desktopPreferences.toolbarPinned);
+  toolbarPinnedRef.current = toolbarPinned;
+  const [toolbarVisible, setToolbarVisible] = useState(true);
+  const [shortcutMenuOpen, setShortcutMenuOpen] = useState(false);
+  const [controlCenterOpen, setControlCenterOpen] = useState(false);
+  const hasOpenMenuRef = useRef(false);
+  hasOpenMenuRef.current = shortcutMenuOpen || controlCenterOpen;
   const [touchInputMode, setTouchInputMode] = useState(desktopPreferences.touchMode);
   const touchModeRef = useRef(desktopPreferences.touchMode);
   touchModeRef.current = touchInputMode;
@@ -150,6 +181,115 @@ export default function RemoteDesktopPage() {
   const supersededRef = useRef(false);
   const connectRef = useRef(null);
   const unmountedRef = useRef(false);
+  // 追踪已按下的键盘键与鼠标键，失焦/切标签/关闭控制时自动补发释放，防卡键。
+  const pressedKeysRef = useRef(new Map());
+  const pressedButtonsRef = useRef(new Set());
+  const wheelRemainderRef = useRef({ x: 0, y: 0 });
+  const wheelResetTimerRef = useRef(0);
+  const toolbarHideTimerRef = useRef(0);
+  const noticeTimerRef = useRef(0);
+  const pointerInsideVideoRef = useRef(false);
+  // 与后端 REMOTE_DESKTOP_ICE_SERVERS 同步的 ICE 列表；首次建会话若发现后端
+  // 下发了自定义 STUN/TURN，会更新此 ref 并立即用新配置重建一次连接。
+  const iceServersRef = useRef(ICE_SERVERS);
+
+  const showNotice = useCallback((message) => {
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    setNotice(message);
+    if (message) {
+      noticeTimerRef.current = window.setTimeout(() => {
+        noticeTimerRef.current = 0;
+        setNotice('');
+      }, NOTICE_AUTO_HIDE_MS);
+    }
+  }, []);
+
+  const persistPreferences = useCallback((overrides = {}) => {
+    writeDesktopPreferences({
+      preset: overrides.preset ?? qualityPresetRef.current,
+      fps: overrides.fps ?? fpsLimitRef.current,
+      touchMode: overrides.touchMode ?? touchModeRef.current,
+      toolbarPinned: overrides.toolbarPinned ?? toolbarPinnedRef.current,
+    });
+  }, []);
+
+  const clearToolbarHideTimer = useCallback(() => {
+    if (toolbarHideTimerRef.current) {
+      window.clearTimeout(toolbarHideTimerRef.current);
+      toolbarHideTimerRef.current = 0;
+    }
+  }, []);
+
+  const scheduleToolbarHide = useCallback((delay = TOOLBAR_AUTO_HIDE_MS) => {
+    clearToolbarHideTimer();
+    if (toolbarPinnedRef.current || hasOpenMenuRef.current) return;
+    toolbarHideTimerRef.current = window.setTimeout(() => {
+      toolbarHideTimerRef.current = 0;
+      if (!toolbarPinnedRef.current && !hasOpenMenuRef.current) {
+        setToolbarVisible(false);
+      }
+    }, delay);
+  }, [clearToolbarHideTimer]);
+
+  const handleToolbarEnter = useCallback(() => {
+    clearToolbarHideTimer();
+    setToolbarVisible(true);
+    // 移入悬浮栏时立刻恢复本地指针并隐藏远程光标覆盖层，避免双光标。
+    pointerInsideVideoRef.current = false;
+    if (surfaceRef.current) surfaceRef.current.style.cursor = 'default';
+    if (cursorOverlayRef.current) cursorOverlayRef.current.style.display = 'none';
+    cursorVisibleRef.current = false;
+  }, [clearToolbarHideTimer]);
+
+  const handleToolbarLeave = useCallback(() => {
+    scheduleToolbarHide();
+  }, [scheduleToolbarHide]);
+
+  const handleToolbarExpand = useCallback(() => {
+    clearToolbarHideTimer();
+    setToolbarVisible(true);
+  }, [clearToolbarHideTimer]);
+
+  const handleShortcutMenuOpenChange = useCallback((open) => {
+    setShortcutMenuOpen(open);
+    const anyOpen = open || controlCenterOpen;
+    hasOpenMenuRef.current = anyOpen;
+    if (anyOpen) {
+      clearToolbarHideTimer();
+      setToolbarVisible(true);
+    } else {
+      surfaceRef.current?.focus({ preventScroll: true });
+      scheduleToolbarHide();
+    }
+  }, [clearToolbarHideTimer, controlCenterOpen, scheduleToolbarHide]);
+
+  const handleControlCenterOpenChange = useCallback((open) => {
+    setControlCenterOpen(open);
+    const anyOpen = open || shortcutMenuOpen;
+    hasOpenMenuRef.current = anyOpen;
+    if (anyOpen) {
+      clearToolbarHideTimer();
+      setToolbarVisible(true);
+    } else {
+      surfaceRef.current?.focus({ preventScroll: true });
+      scheduleToolbarHide();
+    }
+  }, [clearToolbarHideTimer, scheduleToolbarHide, shortcutMenuOpen]);
+
+  const toggleToolbarPin = useCallback(() => {
+    setToolbarPinned((prev) => {
+      const next = !prev;
+      toolbarPinnedRef.current = next;
+      persistPreferences({ toolbarPinned: next });
+      if (next) {
+        clearToolbarHideTimer();
+        setToolbarVisible(true);
+      } else {
+        scheduleToolbarHide(1200);
+      }
+      return next;
+    });
+  }, [clearToolbarHideTimer, persistPreferences, scheduleToolbarHide]);
 
   const sendControl = useCallback((payload, { reliable = false } = {}) => {
     const highFrequency = payload.type === 'pointer'
@@ -373,10 +513,16 @@ export default function RemoteDesktopPage() {
     // 递增、只有真正连上（connectionstate = connected）才清零。若在此重置，
     // 自愈重连永远触达不到 8 次上限，Agent 长期离线时会无界重试。
     try {
-      const server = await apiRequest(`/api/server/s/${encodeURIComponent(serverId)}`, { headers: authHeaders(), cache: 'no-store' });
-      if (generation !== connectionGenerationRef.current) return;
-      setServerName(server.name || server.hostname || serverId);
-      const peer = new RTCPeerConnection({ iceServers: ICE_SERVERS, iceCandidatePoolSize: 4 });
+      // 并行获取主机名称，不阻塞 WebRTC Offer 与会话创建（省去一个串行 RTT）。
+      apiRequest(`/api/server/s/${encodeURIComponent(serverId)}`, { headers: authHeaders(), cache: 'no-store' })
+        .then((server) => {
+          if (generation !== connectionGenerationRef.current) return;
+          if (server?.name || server?.hostname) {
+            setServerName(server.name || server.hostname);
+          }
+        })
+        .catch(() => {});
+      const peer = new RTCPeerConnection({ iceServers: iceServersRef.current, iceCandidatePoolSize: 4 });
       peerRef.current = peer;
       peer.onconnectionstatechange = () => {
         if (peer !== peerRef.current || generation !== connectionGenerationRef.current) return;
@@ -491,6 +637,16 @@ export default function RemoteDesktopPage() {
         return;
       }
       sessionRef.current = created.sessionId;
+      // 若后端通过 REMOTE_DESKTOP_ICE_SERVERS 下发了自定义 STUN/TURN 且与当前
+      // PeerConnection 配置不同，缓存后立即用新配置重建一次，确保浏览器侧同样生效。
+      if (Array.isArray(created.iceServers) && created.iceServers.length > 0) {
+        const nextJson = JSON.stringify(created.iceServers);
+        if (nextJson !== JSON.stringify(iceServersRef.current)) {
+          iceServersRef.current = created.iceServers;
+          connectRef.current?.();
+          return;
+        }
+      }
       for (const signal of pendingLocalIceRef.current.splice(0)) await postSignal(signal, peer, generation);
       // 首次拉取：若会话在建立瞬间就被同主机的新连接接管（另一个页签同时接管），
       // 进入「已被接管」终态。这不是错误，也不自动重连——否则两个页签会互相
@@ -663,33 +819,141 @@ export default function RemoteDesktopPage() {
     };
   }, [closeSession, connect, pollSignals]);
 
+  const releaseAllInputs = useCallback(() => {
+    const channel = channelRef.current;
+    const canSend = channel?.readyState === 'open';
+    if (canSend) {
+      for (const [, entry] of pressedKeysRef.current) {
+        channel.send(JSON.stringify({
+          type: 'key',
+          key: entry.key,
+          code: entry.code,
+          action: 'up',
+        }));
+      }
+      for (const button of pressedButtonsRef.current) {
+        channel.send(JSON.stringify({
+          type: 'mouse',
+          button,
+          action: 'up',
+        }));
+      }
+    }
+    pressedKeysRef.current.clear();
+    pressedButtonsRef.current.clear();
+  }, []);
+
+  const unlockKeyboard = useCallback(() => {
+    try {
+      navigator.keyboard?.unlock?.();
+    } catch {
+      // 浏览器不支持时忽略。
+    }
+    setKeyboardLocked(false);
+  }, []);
+
+  const lockKeyboard = useCallback(async ({ silent = false } = {}) => {
+    if (!keyboardLockSupported) return false;
+    try {
+      await navigator.keyboard.lock(KEYBOARD_LOCK_KEYS);
+      setKeyboardLocked(true);
+      if (!silent) showNotice('已锁定系统快捷键（长按 Esc 退出全屏）');
+      return true;
+    } catch {
+      setKeyboardLocked(false);
+      return false;
+    }
+  }, [keyboardLockSupported, showNotice]);
+
+  const toggleKeyboardLock = useCallback(() => {
+    if (keyboardLocked) {
+      unlockKeyboard();
+      showNotice('已释放系统快捷键锁定');
+    } else {
+      lockKeyboard();
+    }
+  }, [keyboardLocked, lockKeyboard, showNotice, unlockKeyboard]);
+
+  // 同步弹出窗口标题，方便在任务栏与 Alt+Tab 列表中辨认主机。
+  useEffect(() => {
+    const previousTitle = document.title;
+    document.title = serverName ? `${serverName} - 远程桌面` : '远程桌面';
+    return () => {
+      document.title = previousTitle;
+    };
+  }, [serverName]);
+
+  // 视频就绪后，若控制栏未钉住，延迟自动收起进入纯画面沉浸态。
+  useEffect(() => {
+    if (!videoReady) {
+      clearToolbarHideTimer();
+      setToolbarVisible(true);
+      return undefined;
+    }
+    surfaceRef.current?.focus({ preventScroll: true });
+    scheduleToolbarHide();
+    return undefined;
+  }, [clearToolbarHideTimer, scheduleToolbarHide, videoReady]);
+
   useEffect(() => {
     const syncFullscreen = () => {
-      setIsFullscreen(document.fullscreenElement === desktopAreaRef.current);
+      const nextFullscreen = Boolean(document.fullscreenElement);
+      setIsFullscreen(nextFullscreen);
+      if (!nextFullscreen) {
+        unlockKeyboard();
+      } else if (controlEnabled && keyboardLockSupported) {
+        lockKeyboard();
+      }
     };
     document.addEventListener('fullscreenchange', syncFullscreen);
     return () => document.removeEventListener('fullscreenchange', syncFullscreen);
-  }, []);
+  }, [controlEnabled, keyboardLockSupported, lockKeyboard, unlockKeyboard]);
+
+  // 切换为「仅观看」时立刻释放所有按下状态与键盘锁，防止远程卡键。
+  useEffect(() => {
+    if (!controlEnabled) {
+      releaseAllInputs();
+      unlockKeyboard();
+    }
+  }, [controlEnabled, releaseAllInputs, unlockKeyboard]);
 
   useEffect(() => () => {
     clearLongPress();
+    clearToolbarHideTimer();
+    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+    if (wheelResetTimerRef.current) window.clearTimeout(wheelResetTimerRef.current);
     if (pointerFrameRef.current) window.cancelAnimationFrame(pointerFrameRef.current);
     if (absolutePointerFrameRef.current) window.cancelAnimationFrame(absolutePointerFrameRef.current);
-  }, [clearLongPress]);
+    unlockKeyboard();
+  }, [clearLongPress, clearToolbarHideTimer, unlockKeyboard]);
 
-  // 滚轮必须用原生非被动监听器。
-  //
-  // React 19 把 root 上的 `wheel`/`touchmove` 注册成 `{ passive: true }`（见
-  // react-dom 的 passiveBrowserEventsSupported 分支），被动监听器里调用
-  // preventDefault 会被浏览器忽略并告警。结果：滚轮既没发给远程，又照样滚动/
-  // 缩放本地页面，手感表现为「滚一下页面跟着跳、远程纹丝不动」。
-  // 因此这里自己 addEventListener(..., { passive: false }) 接管。
+  // 滚轮必须用原生非被动监听器，并用余量累加器适配笔记本触控板/平滑滚轮：
+  // 1) React 19 把 root 上的 `wheel` 注册成 passive，preventDefault 会失效；
+  // 2) Agent 按 (delta / 100).round() 换算，触控板单次 4~40px 会被舍成 0。
   useEffect(() => {
     const surface = surfaceRef.current;
     if (!surface) return undefined;
     const handleWheel = (event) => {
       event.preventDefault();
-      sendControl({ type: 'wheel', deltaX: event.deltaX, deltaY: event.deltaY });
+      const result = accumulateWheelDelta(
+        wheelRemainderRef.current,
+        event.deltaX,
+        event.deltaY,
+        event.deltaMode,
+      );
+      wheelRemainderRef.current = result.remainder;
+      if (wheelResetTimerRef.current) window.clearTimeout(wheelResetTimerRef.current);
+      wheelResetTimerRef.current = window.setTimeout(() => {
+        wheelRemainderRef.current = { x: 0, y: 0 };
+        wheelResetTimerRef.current = 0;
+      }, 300);
+      if (result.sendDeltaX || result.sendDeltaY) {
+        sendControl({
+          type: 'wheel',
+          deltaX: result.sendDeltaX,
+          deltaY: result.sendDeltaY,
+        });
+      }
     };
     surface.addEventListener('wheel', handleWheel, { passive: false });
     return () => surface.removeEventListener('wheel', handleWheel);
@@ -711,17 +975,60 @@ export default function RemoteDesktopPage() {
       // 进入 bfcache（persisted）意味着页面可能被原样恢复，此时销毁会话会在
       // 用户返回标签页时留下一个已失效的连接；只在真正卸载时关闭。
       if (event.persisted) return;
+      releaseAllInputs();
       closeSession();
     };
     window.addEventListener('pagehide', closeOnPageHide);
     return () => window.removeEventListener('pagehide', closeOnPageHide);
-  }, [closeSession]);
+  }, [closeSession, releaseAllInputs]);
+
+  // 失焦、切标签或拖出窗口松开鼠标时自动补发抬起事件，彻底消除远程卡键/卡左键。
+  useEffect(() => {
+    const handleWindowBlur = () => {
+      releaseAllInputs();
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) releaseAllInputs();
+    };
+    const handleGlobalMouseUp = (event) => {
+      if (!pressedButtonsRef.current.has(event.button)) return;
+      pressedButtonsRef.current.delete(event.button);
+      if (surfaceRef.current?.contains(event.target)) return;
+      sendControl({ type: 'mouse', button: event.button, action: 'up' }, { reliable: true });
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('mouseup', handleGlobalMouseUp, true);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('mouseup', handleGlobalMouseUp, true);
+    };
+  }, [releaseAllInputs, sendControl]);
 
   useEffect(() => {
     const handleKey = (event, action) => {
-      if (!controlEnabled || document.activeElement !== surfaceRef.current) return;
+      if (!controlEnabled || !videoReady) return;
+      const mapKey = event.code || event.key;
+      // 已经向远程发过 down 的按键，即使松开时焦点已切到悬浮栏/菜单，也必须补发 up 防止卡键。
+      if (action === 'up' && pressedKeysRef.current.has(mapKey)) {
+        pressedKeysRef.current.delete(mapKey);
+        sendControl({ type: 'key', key: event.key, code: event.code, action: 'up' }, { reliable: true });
+        return;
+      }
+      // 忽略本地输入法组合态事件（例如 key='Process'），避免向远程发无效键。
+      if (event.isComposing || event.key === 'Process' || event.keyCode === 229) return;
+      // 只要焦点不在本地输入框、按钮或悬浮控制栏内，就直接透传按键，
+      // 避免用户点击控制栏或页面边缘后敲键盘没反应。
+      if (hasOpenMenuRef.current) return;
+      if (isInteractiveTarget(document.activeElement) || isInteractiveTarget(event.target)) return;
       event.preventDefault();
-      sendControl({ type: 'key', key: event.key, code: event.code, action });
+      if (action === 'down') {
+        pressedKeysRef.current.set(mapKey, { key: event.key, code: event.code });
+      } else {
+        pressedKeysRef.current.delete(mapKey);
+      }
+      sendControl({ type: 'key', key: event.key, code: event.code, action }, { reliable: true });
     };
     const keyDown = (event) => handleKey(event, 'down');
     const keyUp = (event) => handleKey(event, 'up');
@@ -731,7 +1038,7 @@ export default function RemoteDesktopPage() {
       window.removeEventListener('keydown', keyDown, true);
       window.removeEventListener('keyup', keyUp, true);
     };
-  }, [controlEnabled, sendControl]);
+  }, [controlEnabled, sendControl, videoReady]);
 
   useEffect(() => {
     if (!videoReady) return undefined;
@@ -892,6 +1199,7 @@ export default function RemoteDesktopPage() {
       }
       lastSentClipboardRef.current = text;
       setError('');
+      showNotice('已发送剪贴板文本到远程');
     } catch {
       setError('读取本地剪贴板失败');
     }
@@ -951,19 +1259,72 @@ export default function RemoteDesktopPage() {
     Boolean(touchGestureRef.current) || performance.now() < ignoreMouseUntilRef.current
   );
 
+  const setLocalCursorHidden = (hidden) => {
+    if (pointerInsideVideoRef.current === hidden) return;
+    pointerInsideVideoRef.current = hidden;
+    if (surfaceRef.current) {
+      surfaceRef.current.style.cursor = hidden && controlEnabled && videoReady ? 'none' : 'default';
+    }
+    if (!hidden && cursorOverlayRef.current) {
+      cursorOverlayRef.current.style.display = 'none';
+      cursorVisibleRef.current = false;
+    }
+  };
+
   const handlePointerMove = (event) => {
     if (suppressSyntheticMouse()) return;
     const position = pointerPosition(event);
-    if (position) scheduleAbsolutePointer(position);
+    if (position) {
+      setLocalCursorHidden(true);
+      scheduleAbsolutePointer(position);
+    } else {
+      // 鼠标移到视频有效区域外的黑边时恢复本地光标，避免「鼠标隐身」。
+      setLocalCursorHidden(false);
+    }
+  };
+
+  const handlePointerLeave = () => {
+    setLocalCursorHidden(false);
   };
 
   const handleMouse = (event, action) => {
     if (suppressSyntheticMouse()) return;
     event.preventDefault();
-    surfaceRef.current?.focus();
+    surfaceRef.current?.focus({ preventScroll: true });
+    if (action === 'down') {
+      pressedButtonsRef.current.add(event.button);
+    } else {
+      pressedButtonsRef.current.delete(event.button);
+    }
     const position = pointerPosition(event);
-    if (position) sendPointerContact(position, action, event.button);
+    if (position) {
+      setLocalCursorHidden(true);
+      sendPointerContact(position, action, event.button);
+    } else if (action === 'up') {
+      sendControl({ type: 'mouse', button: event.button, action: 'up' }, { reliable: true });
+    }
   };
+
+  const sendShortcut = useCallback((shortcut) => {
+    if (!shortcut?.keys?.length) return;
+    setShortcutMenuOpen(false);
+    hasOpenMenuRef.current = controlCenterOpen;
+    const events = buildShortcutKeyEvents(shortcut.keys);
+    let ok = true;
+    for (const payload of events) {
+      if (!sendControl(payload, { reliable: true })) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) {
+      showNotice(`已发送 ${shortcut.combo}`);
+      surfaceRef.current?.focus({ preventScroll: true });
+      scheduleToolbarHide();
+    } else {
+      setError('控制通道未就绪，快捷键未发送');
+    }
+  }, [controlCenterOpen, scheduleToolbarHide, sendControl, showNotice]);
 
   const flushRelativePointer = () => {
     if (pointerFrameRef.current) {
@@ -1265,18 +1626,17 @@ export default function RemoteDesktopPage() {
   const toggleTouchInputMode = useCallback(() => {
     setTouchInputMode((mode) => {
       const next = mode === 'trackpad' ? 'direct' : 'trackpad';
-      writeDesktopPreferences({
-        preset: qualityPresetRef.current,
-        fps: fpsLimitRef.current,
-        touchMode: next,
-      });
+      persistPreferences({ touchMode: next });
       return next;
     });
-  }, []);
+  }, [persistPreferences]);
 
   // 浏览器只允许 script-opened 窗口被 close()，直接调用对普通标签页静默无效，
   // 用户会以为「关不掉」。这里先尝试关闭，若页面仍在则返回上一页。
   const closeDesktop = () => {
+    releaseAllInputs();
+    unlockKeyboard();
+    closeSession();
     window.close();
     window.setTimeout(() => {
       if (window.closed) return;
@@ -1285,9 +1645,11 @@ export default function RemoteDesktopPage() {
     }, 60);
   };
 
+  // 使用 documentElement 进入全屏，使 Kumo Popover（Portal 到 document.body）
+  // 同样处于浏览器全屏 Top Layer 内，避免全屏时点击控制中心/快捷键被遮挡。
   const toggleFullscreen = () => {
     if (document.fullscreenElement) document.exitFullscreen();
-    else desktopAreaRef.current?.requestFullscreen?.();
+    else document.documentElement?.requestFullscreen?.();
   };
 
   const toggleFillMode = () => {
@@ -1300,11 +1662,7 @@ export default function RemoteDesktopPage() {
   const applyQualityPreset = useCallback((presetId) => {
     qualityPresetRef.current = presetId;
     setQualityPreset(presetId);
-    writeDesktopPreferences({
-      preset: presetId,
-      fps: fpsLimitRef.current,
-      touchMode: touchModeRef.current,
-    });
+    persistPreferences({ preset: presetId });
     const profile = remoteDesktopProfileForPreset(presetId, coarsePointerRef.current, fpsLimitRef.current);
     baseProfileRef.current = profile;
     streamProfileRef.current = profile;
@@ -1313,7 +1671,7 @@ export default function RemoteDesktopPage() {
     if (controlChannel?.readyState === 'open') {
       controlChannel.send(JSON.stringify({ type: 'video-config', ...profile, monitor: monitorRef.current }));
     }
-  }, []);
+  }, [persistPreferences]);
 
   // 帧率档位（30/60）。Agent 侧 video_config 会把 fps 钳制到 [30, 60]，60 是
   // 硬上限；NVENC 走 GPU 编码，1080p60 的额外开销主要在上行带宽而非主机 CPU。
@@ -1321,11 +1679,7 @@ export default function RemoteDesktopPage() {
     const normalized = normalizedDesktopFps(nextFps);
     fpsLimitRef.current = normalized;
     setFpsLimit(normalized);
-    writeDesktopPreferences({
-      preset: qualityPresetRef.current,
-      fps: normalized,
-      touchMode: touchModeRef.current,
-    });
+    persistPreferences({ fps: normalized });
     const profile = remoteDesktopProfileForPreset(qualityPresetRef.current, coarsePointerRef.current, normalized);
     baseProfileRef.current = profile;
     streamProfileRef.current = profile;
@@ -1334,7 +1688,7 @@ export default function RemoteDesktopPage() {
     if (controlChannel?.readyState === 'open') {
       controlChannel.send(JSON.stringify({ type: 'video-config', ...profile, monitor: monitorRef.current }));
     }
-  }, []);
+  }, [persistPreferences]);
 
   // 切换采集显示器。Agent 会重启采集并重建编码器;旧 Agent 不识别 monitor,
   // 点击后无效果但不会报错(控制中心也不显示该分组)。
@@ -1351,153 +1705,65 @@ export default function RemoteDesktopPage() {
     }
   }, []);
 
-  // 控制中心内容:把原先平铺在顶栏的画质/帧率/输入等控件收进 Popover,
-  // 顶栏只保留标题、状态、精简指标与几个高频图标按钮,避免多行换行占空间。
-  const renderControlCenter = () => (
-    <div className="grid gap-3">
-      <div className="grid gap-1">
-        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">连接</div>
-        <Button size="sm" variant={controlEnabled ? 'primary' : 'secondary'} className="w-full justify-start" onClick={() => setControlEnabled(value => !value)}>
-          {controlEnabled ? (controlAcknowledged ? '控制通道正常' : '控制已开启') : '仅观看'}
-        </Button>
-        <Button size="sm" variant="secondary" className="w-full justify-start" icon={<RefreshCw className="h-4 w-4" />} onClick={manualReconnect}>
-          重新连接
-        </Button>
-        {videoStatus && (
-          <div className="px-1 text-[11px] text-kumo-subtle">
-            生效:{videoStatus.maxLongEdge}px · {videoStatus.fps} FPS ·{' '}
-            {videoStatus.bitrate ? `${(videoStatus.bitrate / 1_000_000).toFixed(1)} Mbps` : '码率协商中'} · 屏 {videoStatus.monitor + 1}
-          </div>
-        )}
-      </div>
-      {monitors.length > 1 && (
-        <div className="grid gap-1">
-          <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">显示器</div>
-          {monitors.map(item => (
-            <Button
-              key={item.index}
-              size="sm"
-              variant={monitor === item.index ? 'primary' : 'secondary'}
-              className="w-full justify-start"
-              onClick={() => applyMonitor(item.index)}
-            >
-              显示器 {Number(item.index) + 1} · {item.width}×{item.height}
-            </Button>
-          ))}
-        </div>
-      )}
-      <div className="grid gap-1">
-        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">画质</div>
-        <div className="grid grid-cols-3 gap-1">
-          {DESKTOP_QUALITY_PRESETS.map(preset => (
-            <Button
-              key={preset.id}
-              size="sm"
-              variant={qualityPreset === preset.id ? 'primary' : 'secondary'}
-              className="w-full"
-              onClick={() => applyQualityPreset(preset.id)}
-            >
-              {preset.label}
-            </Button>
-          ))}
-        </div>
-        <div className="grid grid-cols-2 gap-1">
-          {DESKTOP_FPS_OPTIONS.map(option => (
-            <Button
-              key={option.id}
-              size="sm"
-              variant={fpsLimit === option.id ? 'primary' : 'secondary'}
-              className="w-full"
-              onClick={() => applyFpsLimit(option.id)}
-            >
-              {option.label}
-            </Button>
-          ))}
-        </div>
-        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={toggleFillMode}>
-          {fillMode === 'cover' ? '画面：填满' : '画面：适应'}
-        </Button>
-        {viewTransform.scale > 1 && (
-          <Button size="sm" variant="secondary" className="w-full justify-start" onClick={resetViewTransform}>
-            重置缩放
-          </Button>
-        )}
-      </div>
-      <div className="grid gap-1">
-        <div className="px-1 text-[11px] font-semibold uppercase tracking-wide text-kumo-subtle">输入</div>
-        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={openSystemKeyboard}>键盘</Button>
-        <Button size="sm" variant="secondary" className="w-full justify-start" onClick={sendLocalClipboard}>发送剪贴板</Button>
-        <Button
-          size="sm"
-          variant={clipboardSync ? 'primary' : 'secondary'}
-          className="w-full justify-start"
-          onClick={() => setClipboardSync(value => !value)}
-        >
-          {clipboardSync ? '剪贴板自动同步' : '剪贴板手动同步'}
-        </Button>
-        <Button
-          size="sm"
-          variant={touchInputMode === 'trackpad' ? 'primary' : 'secondary'}
-          className="w-full justify-start"
-          onClick={toggleTouchInputMode}
-        >
-          {touchInputMode === 'trackpad' ? '触控板模式' : '直接触摸模式'}
-        </Button>
-        {touchInputMode === 'direct' && nativeTouchSupported === false && (
-          <div className="px-1 text-[11px] text-kumo-warning">主机不支持原生触摸注入，已按鼠标模拟</div>
-        )}
-      </div>
-    </div>
-  );
+  const canRetryDirectly = !videoReady
+    && (state === 'failed' || state === 'error' || state === 'closed' || state === 'disconnected');
 
   return (
-    <div className="flex h-dvh min-h-0 flex-col bg-kumo-recessed text-kumo-default">
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-kumo-line bg-kumo-base px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <DesktopDisplay className="h-5 w-5 text-brand" />
-          <div className="truncate text-sm font-semibold text-kumo-strong">{serverName || 'Windows 远程桌面'}</div>
-          <Badge variant={state === 'connected' ? 'success' : state === 'error' || state === 'failed' ? 'error' : 'neutral'} appearance="dot">
-            {stateLabel(state)}
-          </Badge>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <span className="hidden text-[11px] text-kumo-subtle lg:inline">
-            {stats.rtt ? `${stats.rtt} ms · ` : ''}{stats.fps ? `解码 ${stats.fps.toFixed(0)} FPS · ` : ''}
-            {stats.bitrate ? `${(stats.bitrate / 1_000_000).toFixed(1)} Mbps · ` : ''}
-            {stats.loss ? `丢包 ${stats.loss.toFixed(1)}% · ` : ''}
-            {stats.local && stats.remote
-              ? `${stats.localLabel || stats.local} ↔ ${stats.remoteLabel || stats.remote}`
-              : 'ICE 协商中'}
-          </span>
-          <Popover>
-            <Popover.Trigger
-              render={(
-                <Button
-                  size="sm"
-                  shape="square"
-                  variant="secondary"
-                  icon={<Menu className="h-4 w-4" />}
-                  title="控制中心"
-                  aria-label="控制中心"
-                />
-              )}
-            />
-            <Popover.Content side="bottom" align="end" className="w-64 p-2" onClick={event => event.stopPropagation()}>
-              <Popover.Title className="mb-2 text-xs font-semibold text-kumo-strong">控制中心</Popover.Title>
-              {renderControlCenter()}
-            </Popover.Content>
-          </Popover>
-          <Button size="sm" shape="square" variant="secondary" icon={<Maximize2 className="h-4 w-4" />} aria-label={isFullscreen ? '退出全屏' : '全屏'} onClick={toggleFullscreen} />
-          <Button size="sm" shape="square" variant="secondary" icon={<X className="h-4 w-4" />} aria-label="关闭" onClick={closeDesktop} />
-        </div>
-      </header>
-
+    <div className="flex h-dvh w-screen min-h-0 flex-col overflow-hidden bg-kumo-strong text-kumo-default">
       <main ref={desktopAreaRef} className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-kumo-strong">
+        <FloatingControlBar
+          serverName={serverName}
+          state={state}
+          stats={stats}
+          videoReady={videoReady}
+          videoStatus={videoStatus}
+          monitors={monitors}
+          monitor={monitor}
+          qualityPreset={qualityPreset}
+          fpsLimit={fpsLimit}
+          fillMode={fillMode}
+          viewTransform={viewTransform}
+          controlEnabled={controlEnabled}
+          controlAcknowledged={controlAcknowledged}
+          clipboardSync={clipboardSync}
+          touchInputMode={touchInputMode}
+          nativeTouchSupported={nativeTouchSupported}
+          isFullscreen={isFullscreen}
+          keyboardLocked={keyboardLocked}
+          keyboardLockSupported={keyboardLockSupported}
+          toolbarPinned={toolbarPinned}
+          toolbarVisible={toolbarVisible}
+          shortcutMenuOpen={shortcutMenuOpen}
+          controlCenterOpen={controlCenterOpen}
+          onToolbarEnter={handleToolbarEnter}
+          onToolbarLeave={handleToolbarLeave}
+          onToolbarExpand={handleToolbarExpand}
+          onToggleToolbarPin={toggleToolbarPin}
+          onControlCenterOpenChange={handleControlCenterOpenChange}
+          onShortcutMenuOpenChange={handleShortcutMenuOpenChange}
+          onSendShortcut={sendShortcut}
+          onToggleControl={() => setControlEnabled(value => !value)}
+          onReconnect={manualReconnect}
+          onApplyMonitor={applyMonitor}
+          onApplyQualityPreset={applyQualityPreset}
+          onApplyFpsLimit={applyFpsLimit}
+          onToggleFillMode={toggleFillMode}
+          onResetViewTransform={resetViewTransform}
+          onOpenSystemKeyboard={openSystemKeyboard}
+          onSendLocalClipboard={sendLocalClipboard}
+          onToggleClipboardSync={() => setClipboardSync(value => !value)}
+          onToggleTouchInputMode={toggleTouchInputMode}
+          onToggleKeyboardLock={toggleKeyboardLock}
+          onToggleFullscreen={toggleFullscreen}
+          onCloseDesktop={closeDesktop}
+        />
+
         <div
           ref={surfaceRef}
           tabIndex={0}
-          className="relative flex h-full w-full items-center justify-center overflow-hidden outline-none focus:ring-2 focus:ring-kumo-brand"
+          className="relative flex h-full w-full items-center justify-center overflow-hidden outline-none"
           onMouseMove={handlePointerMove}
+          onMouseLeave={handlePointerLeave}
           onMouseDown={(event) => handleMouse(event, 'down')}
           onMouseUp={(event) => handleMouse(event, 'up')}
           onContextMenu={(event) => event.preventDefault()}
@@ -1508,10 +1774,7 @@ export default function RemoteDesktopPage() {
           style={{
             touchAction: 'none',
             overscrollBehavior: 'contain',
-            // 控制开启时隐藏本地指针：远程光标由下面的覆盖层绘制（Agent 不再
-            // 把系统光标烧进视频帧）。否则触屏/触控板移动光标时本地箭头会与
-            // 远程位置不一致，看起来像两个鼠标。
-            cursor: controlEnabled && videoReady ? 'none' : 'default',
+            cursor: 'default',
           }}
         >
           <video
@@ -1553,27 +1816,66 @@ export default function RemoteDesktopPage() {
             </svg>
           </div>
           {state === 'superseded' && (
-            <div className="flex flex-col items-center gap-3 text-center text-kumo-inverse/70">
+            <div className="flex flex-col items-center gap-3 px-4 text-center text-kumo-inverse/80">
               <DesktopDisplay className="h-12 w-12" />
-              <div className="text-sm">已被其他页面接管</div>
-              <div className="max-w-lg text-xs text-kumo-inverse/45">
-                同一主机同时只允许一个远程桌面会话。另一处（其他页签或设备）已接管该会话，本页已停止拉流。
+              <div className="text-sm font-medium">已被其他页面接管</div>
+              <div className="max-w-lg text-xs text-kumo-inverse/55">
+                同一主机同时只允许一个远程桌面会话。另一处（其他窗口或设备）已接管该会话，本页已停止拉流。
                 点击下方按钮可夺回控制权，原页面会随即让位。
               </div>
-              <Button size="sm" variant="primary" onClick={manualReconnect}>重新接管</Button>
+              <div className="flex items-center gap-2">
+                <Button size="sm" variant="primary" onClick={manualReconnect}>重新接管</Button>
+                <Button size="sm" variant="secondary" onClick={closeDesktop}>关闭窗口</Button>
+              </div>
             </div>
           )}
           {!videoReady && state !== 'superseded' && (
-            <div className="flex flex-col items-center gap-3 text-center text-kumo-inverse/70">
+            <div className="flex flex-col items-center gap-3 px-4 text-center text-kumo-inverse/80">
               <DesktopDisplay className="h-12 w-12" />
-              <div className="text-sm">{stateLabel(state)}</div>
-              <div className="max-w-lg text-xs text-kumo-inverse/45">正在交换公网候选地址并尝试 UDP 打洞。严格直连模式下桌面数据不经任何中转。</div>
+              <div className="text-sm font-medium">
+                {serverName ? `${serverName} · ` : ''}{stateLabel(state)}
+              </div>
+              <div className="max-w-lg text-xs text-kumo-inverse/55">
+                {canRetryDirectly
+                  ? (error || '连接已中断或打洞失败。请确认主机在线、UDP 未被阻断，或稍后重试。')
+                  : '正在交换公网候选地址并尝试 UDP 直连打洞，画面就绪后控制栏会自动收起到顶部边缘。'}
+              </div>
+              {canRetryDirectly && (
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="primary" icon={<RefreshCw className="h-3.5 w-3.5" />} onClick={manualReconnect}>
+                    重新连接
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={closeDesktop}>关闭窗口</Button>
+                </div>
+              )}
             </div>
           )}
         </div>
+
+        {/* 顶部轻提示：放在悬浮控制栏下方，绝不遮挡底部 Windows 任务栏 */}
+        {notice && !error && (
+          <div
+            data-rd-ui="true"
+            className="pointer-events-none absolute left-1/2 top-14 z-30 -translate-x-1/2 rounded-full border border-kumo-line bg-kumo-base/90 px-3.5 py-1 text-xs font-medium text-kumo-strong shadow-md backdrop-blur-md"
+          >
+            {notice}
+          </div>
+        )}
         {error && (
-          <div className="absolute bottom-4 left-1/2 max-w-2xl -translate-x-1/2 rounded-md border border-kumo-danger/40 bg-kumo-danger/90 px-4 py-2 text-sm font-semibold text-kumo-inverse">
-            {error}
+          <div
+            data-rd-ui="true"
+            className="absolute left-1/2 top-14 z-30 flex max-w-xl -translate-x-1/2 items-center gap-2 rounded-lg border border-kumo-danger/40 bg-kumo-danger/95 px-3.5 py-1.5 text-xs font-medium text-kumo-inverse shadow-lg backdrop-blur-md"
+          >
+            <span className="min-w-0 truncate">{error}</span>
+            <Button
+              size="xs"
+              shape="square"
+              variant="ghost"
+              className="text-kumo-inverse"
+              icon={<X className="h-3.5 w-3.5" />}
+              aria-label="关闭提示"
+              onClick={() => setError('')}
+            />
           </div>
         )}
       </main>

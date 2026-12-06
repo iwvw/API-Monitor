@@ -67,7 +67,7 @@ import {
   terminalReconnectDelay,
   TERMINAL_HEARTBEAT_MS,
 } from '../modules/serverTerminal.js';
-import { canOpenRemoteDesktop, remoteDesktopPath } from '../modules/remoteDesktop.js';
+import { canOpenRemoteDesktop, openRemoteDesktopWindow } from '../modules/remoteDesktop.js';
 import { getSftpRoots, readSftpFile, writeSftpFile } from '../modules/server-sftp.js';
 import { formatDockerContainerPorts } from '../modules/docker-format.js';
 import { getOnepanelReverseProxyDomains } from '../modules/onepanel.js';
@@ -6284,7 +6284,10 @@ function ServerPage() {
       toast.warning('远程桌面仅支持在线且已升级的 Windows Agent');
       return;
     }
-    window.open(remoteDesktopPath(server.id), '_blank', 'noopener,noreferrer');
+    const opened = openRemoteDesktopWindow(server.id);
+    if (!opened) {
+      toast.warning('浏览器拦截了远程桌面弹窗，请允许当前站点弹出窗口后重试');
+    }
   };
 
   const getTerminalCopyBaseName = session => {
