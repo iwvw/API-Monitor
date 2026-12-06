@@ -133,7 +133,7 @@ pub async fn probe(raw: &str) -> Result<String, String> {
     let (process_running, pid, detail, listener_pid, listener_matches, memory_bytes, cpu_percent) =
         tokio::task::spawn_blocking(move || {
             let listener_pid = listening_pid(port);
-            let (process_running, pid, detail) = match_process(&terms_for_pid);
+            let (process_running, pid, detail) = match_process(&terms_for_pid, listener_pid);
             // 关联验证：监听 PID 命中进程规则才算「该实例在跑」。
             let listener_matches = match listener_pid {
                 Some(lpid) => process_name_matches(lpid, &terms_for_pid),
@@ -321,19 +321,40 @@ fn cmdline_matches(_pid: u32, _terms: &[String]) -> bool {
 
 /// 查询监听指定回环端口的进程 PID。
 ///
-/// 只关心 `127.0.0.1:<port>` 上的 LISTEN：AI Agent 服务按约定绑定回环。
-/// 查不到返回 None（端口未监听，或无权限查询）。
+/// 只关心 `127.0.0.1:<port>`（或 `::1:<port>`）上的监听：AI Agent 服务按约定
+/// 绑定回环。查不到返回 None（端口未监听，或无权限查询）。
+///
+/// Windows 上先查 LISTEN 表；某些场景（例如监听 socket 由其它进程创建后经句柄
+/// 复制/继承交到当前进程）端口并不出现在 LISTEN 表里，此时退回全量 TCP 表按
+/// 「本地端口 + 回环地址 + 非零 OwningPid」定位归属进程。这只做事实定位，不改变
+/// 云端「端口与进程必须同一归属」的关联判定：找不到归属仍返回 None。
 #[cfg(target_os = "windows")]
 pub(crate) fn listening_pid(port: u16) -> Option<u32> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetExtendedTcpTable, MIB_TCP6TABLE_OWNER_PID, MIB_TCP6ROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
-        MIB_TCPROW_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+        TCP_TABLE_OWNER_PID_ALL, TCP_TABLE_OWNER_PID_LISTENER,
+    };
+    scan_tcp_table(TCP_TABLE_OWNER_PID_LISTENER, port)
+        .or_else(|| scan_tcp_table(TCP_TABLE_OWNER_PID_ALL, port))
+}
+
+/// 在指定的 Windows TCP 表中查找占用回环 `port` 的进程 PID。
+///
+/// 同时扫描 IPv4（127.0.0.1）与 IPv6（::1）；只接受非零 OwningPid，避免把已无
+/// 属主的残留 socket 当成有效监听者。`table_class` 既可为
+/// `TCP_TABLE_OWNER_PID_LISTENER`，也可为 `TCP_TABLE_OWNER_PID_ALL`（后者不按
+/// 状态过滤，用于兜底 LISTEN 表查不到的场景）。
+#[cfg(target_os = "windows")]
+fn scan_tcp_table(
+    table_class: windows_sys::Win32::NetworkManagement::IpHelper::TCP_TABLE_CLASS,
+    port: u16,
+) -> Option<u32> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID, MIB_TCPROW_OWNER_PID,
+        MIB_TCPTABLE_OWNER_PID,
     };
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
-    // MIB_TCP_STATE_LISTEN
-    const TCP_STATE_LISTEN: u32 = 2;
 
     unsafe {
         // IPv4
@@ -343,7 +364,7 @@ pub(crate) fn listening_pid(port: u16) -> Option<u32> {
             &mut size,
             0,
             AF_INET as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            table_class,
             0,
         );
         if ret == ERROR_INSUFFICIENT_BUFFER && size > 0 {
@@ -353,7 +374,7 @@ pub(crate) fn listening_pid(port: u16) -> Option<u32> {
                 &mut size,
                 0,
                 AF_INET as u32,
-                TCP_TABLE_OWNER_PID_LISTENER,
+                table_class,
                 0,
             );
             if ret == 0 {
@@ -362,13 +383,13 @@ pub(crate) fn listening_pid(port: u16) -> Option<u32> {
                 let rows = std::ptr::addr_of!((*table).table) as *const MIB_TCPROW_OWNER_PID;
                 for index in 0..count {
                     let row = &*rows.add(index);
-                    if row.dwState != TCP_STATE_LISTEN {
-                        continue;
-                    }
                     // dwLocalPort 是网络字节序，低 16 位为端口。
                     let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
                     // dwLocalAddr 同为网络字节序；0x0100007F 即 127.0.0.1。
-                    if local_port == port && u32::from_be(row.dwLocalAddr) == 0x7F00_0001 {
+                    if local_port == port
+                        && u32::from_be(row.dwLocalAddr) == 0x7F00_0001
+                        && row.dwOwningPid != 0
+                    {
                         return Some(row.dwOwningPid);
                     }
                 }
@@ -382,7 +403,7 @@ pub(crate) fn listening_pid(port: u16) -> Option<u32> {
             &mut size6,
             0,
             AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_LISTENER,
+            table_class,
             0,
         );
         if ret6 == ERROR_INSUFFICIENT_BUFFER && size6 > 0 {
@@ -392,23 +413,20 @@ pub(crate) fn listening_pid(port: u16) -> Option<u32> {
                 &mut size6,
                 0,
                 AF_INET6 as u32,
-                TCP_TABLE_OWNER_PID_LISTENER,
+                table_class,
                 0,
             );
             if ret6 == 0 {
                 let table6 = buf6.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID;
                 let count6 = (*table6).dwNumEntries as usize;
                 let rows6 = std::ptr::addr_of!((*table6).table) as *const MIB_TCP6ROW_OWNER_PID;
+                // ::1 的 16 字节表示为前 15 字节全 0、最后一字节为 1。
+                let mut loopback = [0u8; 16];
+                loopback[15] = 1;
                 for index in 0..count6 {
                     let row = &*rows6.add(index);
-                    if row.dwState != TCP_STATE_LISTEN {
-                        continue;
-                    }
                     let local_port = u16::from_be((row.dwLocalPort & 0xFFFF) as u16);
-                    // ::1 的 16 字节表示为前 15 字节全 0、最后一字节为 1。
-                    let mut loopback = [0u8; 16];
-                    loopback[15] = 1;
-                    if local_port == port && row.ucLocalAddr == loopback {
+                    if local_port == port && row.ucLocalAddr == loopback && row.dwOwningPid != 0 {
                         return Some(row.dwOwningPid);
                     }
                 }
@@ -496,8 +514,9 @@ async fn tcp_listening(port: u16) -> bool {
 }
 
 /// 在系统进程列表中匹配进程名。返回（是否命中, pid, 说明）。
-/// 优先精确匹配可执行文件名，其次子串匹配；避免多个候选时报告任意第一个。
-fn match_process(terms: &[String]) -> (bool, u32, String) {
+/// 优先精确匹配可执行文件名，其次子串匹配；同名多进程时优先返回监听目标端口的
+/// 那个进程（`preferred_pid`），避免报告到与实例无关的同名进程。
+fn match_process(terms: &[String], preferred_pid: Option<u32>) -> (bool, u32, String) {
     if terms.is_empty() {
         return (false, 0, "未配置进程匹配规则".to_string());
     }
@@ -508,31 +527,36 @@ fn match_process(terms: &[String]) -> (bool, u32, String) {
     let mut exact: Option<(u32, String)> = None;
     let mut fuzzy: Option<(u32, String)> = None;
     for (pid, process) in system.processes() {
+        let pid_u32 = pid.as_u32();
         let name = process.name().to_string_lossy().to_lowercase();
         // .exe 后缀只在这里剥离一次，避免在内层循环里反复 format。
         let trimmed = name.strip_suffix(".exe").unwrap_or(name.as_str());
 
-        // 名称精确匹配优先级最高；命中即可结束扫描（exact.or(fuzzy) 保证精确优先）。
-        if exact.is_none() && terms.iter().any(|term| trimmed == term.as_str()) {
-            exact = Some((pid.as_u32(), name.clone()));
-            break;
-        }
-        // 名称子串命中次之。
-        if fuzzy.is_none() && terms.iter().any(|term| name.contains(term.as_str())) {
-            fuzzy = Some((pid.as_u32(), name.clone()));
-            continue;
-        }
+        let is_exact = terms.iter().any(|term| trimmed == term.as_str());
+        let mut hit = is_exact || terms.iter().any(|term| name.contains(term.as_str()));
         // 名称未命中时再看命令行：逐段匹配 argv（含脚本名等中间参数），避免
         // 「python script.py」这类启动器进程漏判；逐段比较也不需拼接整串。
-        if fuzzy.is_none() {
-            let cmd_hit = process.cmd().iter().any(|part| {
+        if !hit && fuzzy.is_none() {
+            hit = process.cmd().iter().any(|part| {
                 let value = part.to_string_lossy().to_lowercase();
                 let value = value.strip_suffix(".exe").unwrap_or(&value);
                 terms.iter().any(|term| value.contains(term.as_str()))
             });
-            if cmd_hit {
-                fuzzy = Some((pid.as_u32(), name.clone()));
+        }
+        if !hit {
+            continue;
+        }
+
+        // 监听目标端口的进程优先级最高：同名多进程时它就是实例本体。
+        if Some(pid_u32) == preferred_pid {
+            return (true, pid_u32, format!("匹配进程 {}（监听端口）", name));
+        }
+        if is_exact {
+            if exact.is_none() {
+                exact = Some((pid_u32, name.clone()));
             }
+        } else if fuzzy.is_none() {
+            fuzzy = Some((pid_u32, name.clone()));
         }
     }
     if let Some((pid, name)) = exact.or(fuzzy) {
@@ -1761,8 +1785,8 @@ fn agent_port_stream_url(
 mod tests {
     use super::{
         build_http_response, extract_token, handle_keepalive_request, handle_reuse_request, listening_pid,
-        parse_keepalive_request, parse_lightweight_request, probe, process_resources, read_request_body, redact_secrets,
-        urlencoding, v2_session_id, KEEPALIVE_BODY_MAX,
+        match_process, parse_keepalive_request, parse_lightweight_request, probe, process_resources,
+        read_request_body, redact_secrets, urlencoding, v2_session_id, KEEPALIVE_BODY_MAX,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2443,6 +2467,27 @@ Authorization: Basic b3BlbmNvZGU6c2VjcmV0\r\nAccept: */*\r\n\r\n";
 
         assert_eq!(parsed["portListening"], serde_json::json!(true));
         assert_eq!(parsed["listenerMatchesProcess"], serde_json::json!(false));
+    }
+
+    // 同名多进程（例如本机残留了旧的 opencode.exe）时，match_process 必须优先返回
+    // 监听目标端口的那个 PID，而不是进程表里先撞见的任意同名进程。
+    #[test]
+    fn match_process_prefers_listener_pid_among_same_name() {
+        // 用当前进程的真实进程名做匹配规则，保证一定能命中（exe 文件名在 Linux 上
+        // 会被截断成 comm，直接用 comm 更可靠）。
+        let mut system = sysinfo::System::new();
+        system.refresh_processes(sysinfo::ProcessesToUpdate::All);
+        let own = std::process::id();
+        let own_name = system
+            .process(sysinfo::Pid::from_u32(own))
+            .map(|p| p.name().to_string_lossy().to_string())
+            .unwrap_or_default();
+        assert!(!own_name.is_empty(), "应能读取当前进程名");
+        let terms = vec![own_name.to_lowercase()];
+
+        let (running, pid, detail) = match_process(&terms, Some(own));
+        assert!(running, "应命中本进程: {detail}");
+        assert_eq!(pid, own, "应优先返回监听端口的 PID（detail={detail}）");
     }
 
     #[test]
