@@ -277,16 +277,23 @@ export function statusCodeTone(code) {
   return 'success';
 }
 
+// 生成阶段低于该阈值时不输出速度：上游把整段回复合并成一帧下发时，首字与末字
+// 几乎同时到达，此时算出来的「速度」反映的是投递方式而非模型生成速度。
+export const MIN_GENERATION_MS = 200;
+
 // logOutputSpeedText 计算单次请求的输出速度（TPS，输出词元/秒）：
-// 输出词元数 ÷ 实际输出耗时（总耗时 − 首字耗时）。非流式无首字（ttfb=0）即用总
-// 耗时；输出为 0 或无法计时时返回 null。整数取整、小数保留 1 位。
+// 输出词元数 ÷ 生成耗时（总耗时 − 首字耗时）。只对可观测「首字」的流式请求计算：
+// 非流式上游一次性缓冲整段回复，无法把排队/prefill 等待从总耗时里剥离，速度不可测，
+// 直接返回 null。输出为 0、生成阶段过短（< MIN_GENERATION_MS）或无法计时时同样返回 null。
+// 整数取整、小数保留 1 位。
 export function logOutputSpeedText(log) {
   const tokens = Number(log?.completionTokens) || 0;
   const latency = Number(log?.latencyMs) || 0;
   const ttfb = Number(log?.ttfbMs) || 0;
   if (!(tokens > 0)) return null;
+  if (!log?.stream) return null;
   const genMs = Math.max(0, latency - ttfb);
-  if (genMs <= 0) return null;
+  if (genMs < MIN_GENERATION_MS) return null;
   const tps = (tokens / genMs) * 1000;
   return `${tps >= 100 ? tps.toFixed(0) : tps.toFixed(1)}`;
 }

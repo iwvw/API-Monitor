@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { formatCompact, formatTokensAxis, resolveAxisTicks } from './utils.js';
+import {
+  MIN_GENERATION_MS,
+  formatCompact,
+  formatTokensAxis,
+  logOutputSpeedText,
+  resolveAxisTicks,
+} from './utils.js';
 
 describe('resolveAxisTicks', () => {
   it('词元轴刻度落在 1/2/5×10^k 上,标签互不相同', () => {
@@ -47,5 +53,62 @@ describe('formatTokensAxis', () => {
     expect(formatTokensAxis(100000000)).toBe('1亿');
     expect(formatTokensAxis(150000000)).toBe('1.5亿');
     expect(formatTokensAxis(12000000)).toBe('1.2千万');
+  });
+});
+
+// logOutputSpeedText 的口径对齐 OpenRouter 的 tok/s：输出词元 ÷（总耗时 − 首字耗时）；
+// 仅对流式（可观测首字）计算，且生成阶段短于 200ms 时不下结论（合并帧下发会把速度
+// 算成投递方式）。
+describe('logOutputSpeedText', () => {
+  it('按 输出词元 ÷ 生成耗时 计算，参考例：1000 词元 / 8s = 125', () => {
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 1000, latencyMs: 12000, ttfbMs: 4000 })
+    ).toBe('125');
+  });
+
+  it('非流式无首字（ttfb=0）不计算，返回 null', () => {
+    expect(
+      logOutputSpeedText({ stream: false, completionTokens: 500, latencyMs: 5000, ttfbMs: 0 })
+    ).toBeNull();
+  });
+
+  it('缺少 stream 字段时不计算，返回 null', () => {
+    expect(
+      logOutputSpeedText({ completionTokens: 500, latencyMs: 5000, ttfbMs: 1000 })
+    ).toBeNull();
+  });
+
+  it(`生成阶段短于 ${MIN_GENERATION_MS}ms 返回 null（不打印虚高速度）`, () => {
+    // 上游把整段回复合并成一帧：167 词元、首字与末字相差 1ms。
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 167, latencyMs: 58829, ttfbMs: 58828 })
+    ).toBeNull();
+  });
+
+  it(`生成阶段恰好 ${MIN_GENERATION_MS}ms 仍可计算`, () => {
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 100, latencyMs: 1200, ttfbMs: 1000 })
+    ).toBe('500');
+  });
+
+  it('无输出词元返回 null', () => {
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 0, latencyMs: 5000, ttfbMs: 1000 })
+    ).toBeNull();
+  });
+
+  it('首字耗时大于等于总耗时（无法计时）返回 null', () => {
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 100, latencyMs: 2000, ttfbMs: 2000 })
+    ).toBeNull();
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 100, latencyMs: 2000, ttfbMs: 3000 })
+    ).toBeNull();
+  });
+
+  it('低于 100 tok/s 保留一位小数', () => {
+    expect(
+      logOutputSpeedText({ stream: true, completionTokens: 10, latencyMs: 2000, ttfbMs: 1000 })
+    ).toBe('10.0');
   });
 });

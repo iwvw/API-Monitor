@@ -567,7 +567,7 @@ export function GatewayLogsTab({ analytics, endpoints }) {
                                     const genSec = Math.max(0, (Number(log.latencyMs) || 0) - (Number(log.ttfbMs) || 0)) / 1000;
                                     return `输出速度 ${logOutputSpeedText(log)} T/S（输出词元 ${log.completionTokens} ÷ 输出耗时 ${genSec.toFixed(1)}s）`;
                                   })()
-                                : '无输出或无法计时'
+                                : '无输出、非流式或生成阶段过短，无法计时'
                             }
                           >
                             {logOutputSpeedText(log) || '—'}
