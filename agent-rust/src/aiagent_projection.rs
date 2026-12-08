@@ -276,6 +276,18 @@ struct SkeletonTurn {
     last_part_is_text: bool,
     reasoning_count: u64,
     step_count: u64,
+    /// 每轮模型用时（ms）：Σ(streamed − created)，缺 streamed 时用 completed − created − 工具时长。
+    llm_ms: u64,
+    /// 每轮工具调用累计用时（ms）：逐次 end − start 相加，并行各自计时。
+    tool_ms: u64,
+    /// 每轮首 token 等待累计（ms）。
+    ttft_ms: u64,
+    /// 有首 token 记录的步数。
+    ttft_steps: u64,
+    /// 每轮解码窗口累计（ms）：Σ(streamed − firstToken)，不含 TTFT。
+    decode_ms: u64,
+    /// 与解码窗口同源的输出 token 累计（output + reasoning）。
+    decode_tokens: u64,
     changed_files: Vec<Value>,
     /// 「已转入后台」的任务（骨架剥掉了工具 part，必须单独保留）
     background_jobs: Vec<Value>,
@@ -330,6 +342,12 @@ impl SkeletonTurn {
             last_part_is_text: false,
             reasoning_count: 0,
             step_count: 0,
+            llm_ms: 0,
+            tool_ms: 0,
+            ttft_ms: 0,
+            ttft_steps: 0,
+            decode_ms: 0,
+            decode_tokens: 0,
             changed_files: Vec::new(),
             background_jobs: Vec::new(),
         }
@@ -337,12 +355,15 @@ impl SkeletonTurn {
 
     fn absorb_assistant(&mut self, obj: &serde_json::Map<String, Value>) {
         let message_id = obj.get("id").and_then(Value::as_str).unwrap_or("");
+        let time = obj.get("time").and_then(Value::as_object);
+        let created = time.and_then(|t| t.get("created")).and_then(Value::as_u64);
+        let first_token = time
+            .and_then(|t| t.get("firstToken").or_else(|| t.get("first_token")))
+            .and_then(Value::as_u64);
+        let streamed = time.and_then(|t| t.get("streamed")).and_then(Value::as_u64);
+        let completed = time.and_then(|t| t.get("completed")).and_then(Value::as_u64);
         // 取该轮最后一个「已完成」时间：折叠块 header 的「已处理 N 分钟」由此算出。
-        if let Some(completed) = obj
-            .get("time")
-            .and_then(|time| time.get("completed"))
-            .and_then(Value::as_u64)
-        {
+        if let Some(completed) = completed {
             if self.completed.map_or(true, |current| completed > current) {
                 self.completed = Some(completed);
             }
@@ -354,6 +375,57 @@ impl SkeletonTurn {
             // 让它对这一轮改用完整消息拉取（方案 A）。
             self.unsettled = true;
         }
+
+        let output_tokens = obj
+            .get("tokens")
+            .and_then(Value::as_object)
+            .and_then(|tokens| tokens.get("output"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning_tokens = obj
+            .get("tokens")
+            .and_then(Value::as_object)
+            .and_then(|tokens| tokens.get("reasoning"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut message_tool_ms: u64 = 0;
+        if let Some(Value::Array(parts)) = obj.get("content") {
+            for part in parts {
+                if let Some(part) = part.as_object() {
+                    if part.get("type").and_then(Value::as_str) == Some("tool") {
+                        message_tool_ms += tool_duration_ms(part).unwrap_or(0);
+                    }
+                }
+            }
+        }
+        // 模型用时：优先 streamed − created（响应体结束 − 请求发出，含 TTFT、不含工具）；
+        // 缺 streamed 时退化为 completed − created − 本步工具时长。
+        let model_ms = match (created, streamed) {
+            (Some(start), Some(end)) if end > start => end - start,
+            _ => match (created, completed) {
+                (Some(start), Some(end)) if end > start => {
+                    end.saturating_sub(start).saturating_sub(message_tool_ms)
+                }
+                _ => 0,
+            },
+        };
+        self.llm_ms += model_ms;
+        self.tool_ms += message_tool_ms;
+        // TTFT：请求发出 → 首 token。
+        if let (Some(start), Some(first)) = (created, first_token) {
+            if first > start {
+                self.ttft_ms += first - start;
+                self.ttft_steps += 1;
+            }
+        }
+        // 解码窗口：首 token → 响应体结束（不含 TTFT），token 取 output + reasoning。
+        if let (Some(first), Some(end)) = (first_token, streamed) {
+            if end > first {
+                self.decode_ms += end - first;
+                self.decode_tokens += output_tokens + reasoning_tokens;
+            }
+        }
+
         let Some(Value::Array(parts)) = obj.get("content") else {
             return;
         };
@@ -678,6 +750,18 @@ impl SkeletonTurn {
         let mut stats = serde_json::Map::new();
         stats.insert("reasoningCount".to_string(), Value::from(self.reasoning_count));
         stats.insert("stepCount".to_string(), Value::from(self.step_count));
+        // 每轮 timing 聚合：骨架里没有逐条中间消息，客户端无法自行反推，
+        // 只能由 Agent 折叠整轮给出（口径见 SkeletonTurn 的字段注释）。
+        if self.llm_ms > 0 || self.tool_ms > 0 || self.ttft_steps > 0 || self.decode_ms > 0 {
+            let mut timing = serde_json::Map::new();
+            timing.insert("llmMs".to_string(), Value::from(self.llm_ms));
+            timing.insert("toolMs".to_string(), Value::from(self.tool_ms));
+            timing.insert("ttftMs".to_string(), Value::from(self.ttft_ms));
+            timing.insert("ttftSteps".to_string(), Value::from(self.ttft_steps));
+            timing.insert("decodeMs".to_string(), Value::from(self.decode_ms));
+            timing.insert("decodeTokens".to_string(), Value::from(self.decode_tokens));
+            stats.insert("timing".to_string(), Value::Object(timing));
+        }
         obj.insert("stats".to_string(), Value::Object(stats));
         // 未定稿标记：客户端据此把这一轮排除在骨架之外，改走完整消息拉取。
         if self.unsettled {
@@ -694,6 +778,41 @@ impl SkeletonTurn {
         }
         Value::Object(obj)
     }
+}
+
+/// 单个 tool part 的执行时长（ms）。
+///
+/// 兼容两套落点：实时/部分历史在 `state.time.{start,end}`，历史消息在
+/// part 级 `time.{created,ran,completed}`（见前端 `adaptToolState`）。
+/// 起点未知或时长越界一律视为未知，不返回 0 —— 与前端 `toolTimeWindow` 同口径。
+fn tool_duration_ms(part: &serde_json::Map<String, Value>) -> Option<u64> {
+    /// 工具耗时不可能超过 30 天；超过说明 start 是坏值。
+    const MAX_TOOL_DURATION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+    fn pick(target: Option<&serde_json::Map<String, Value>>, keys: &[&str]) -> Option<u64> {
+        let target = target?;
+        for key in keys {
+            if let Some(value) = target.get(*key).and_then(Value::as_u64) {
+                if value > 0 {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+    let state_time = part
+        .get("state")
+        .and_then(Value::as_object)
+        .and_then(|state| state.get("time"))
+        .and_then(Value::as_object);
+    let part_time = part.get("time").and_then(Value::as_object);
+    let start =
+        pick(state_time, &["start", "created"]).or_else(|| pick(part_time, &["created", "ran"]))?;
+    let end = pick(state_time, &["end"]).or_else(|| pick(part_time, &["completed"]))?;
+    let duration = end.checked_sub(start)?;
+    if duration == 0 || duration > MAX_TOOL_DURATION_MS {
+        return None;
+    }
+    Some(duration)
 }
 
 /// 是否是合法的 shell id（`sh_` + 字母数字）。
@@ -1419,6 +1538,70 @@ mod tests {
         assert_eq!(skeleton[0]["reply"]["messageID"], "msg_a1");
         // 90 秒
         assert_eq!(skeleton[0]["durationMs"], 90000u64);
+    }
+
+    /// 骨架：每轮带回 timing 聚合（模型用时 / 工具用时）。
+    #[test]
+    fn skeleton_reports_per_turn_timing() {
+        let messages = vec![
+            json!({ "type": "user", "id": "u1", "text": "跑一下", "time": { "created": 1_000u64 } }),
+            json!({
+                "type": "assistant",
+                "id": "a1",
+                "time": { "created": 1_000u64, "streamed": 3_000u64, "completed": 6_000u64 },
+                "tokens": { "output": 100, "reasoning": 50 },
+                "content": [
+                    { "type": "text", "text": "先看看" },
+                    { "type": "tool", "name": "bash", "time": { "created": 3_200u64, "completed": 5_500u64 } }
+                ]
+            }),
+            json!({
+                "type": "assistant",
+                "id": "a2",
+                "time": { "created": 6_000u64, "streamed": 8_000u64, "completed": 9_000u64 },
+                "tokens": { "output": 20 },
+                "content": [{ "type": "text", "text": "好了" }]
+            })
+        ];
+        let skeleton = skeleton_of(messages);
+        let timing = &skeleton[0]["stats"]["timing"];
+        // 模型用时 = (3000 − 1000) + (8000 − 6000) = 4000
+        assert_eq!(timing["llmMs"], 4000u64);
+        // 工具用时 = 5500 − 3200 = 2300
+        assert_eq!(timing["toolMs"], 2300u64);
+        // 无 firstToken → 没有 TTFT / 解码样本
+        assert_eq!(timing["ttftSteps"], 0u64);
+        assert_eq!(timing["decodeMs"], 0u64);
+    }
+
+    /// 骨架：首 token 存在时，TTFT 与解码窗口分别落账（解码不含 TTFT）。
+    #[test]
+    fn skeleton_reports_ttft_and_decode_window() {
+        let messages = vec![
+            json!({ "type": "user", "id": "u1", "text": "说句话", "time": { "created": 1_000u64 } }),
+            json!({
+                "type": "assistant",
+                "id": "a1",
+                "time": {
+                    "created": 1_000u64,
+                    "firstToken": 1_400u64,
+                    "streamed": 3_000u64,
+                    "completed": 3_100u64
+                },
+                "tokens": { "output": 200, "reasoning": 40 },
+                "content": [{ "type": "text", "text": "ok" }]
+            })
+        ];
+        let skeleton = skeleton_of(messages);
+        let timing = &skeleton[0]["stats"]["timing"];
+        // TTFT = 1400 − 1000
+        assert_eq!(timing["ttftMs"], 400u64);
+        assert_eq!(timing["ttftSteps"], 1u64);
+        // 解码窗口 = 3000 − 1400，token = output + reasoning
+        assert_eq!(timing["decodeMs"], 1600u64);
+        assert_eq!(timing["decodeTokens"], 240u64);
+        // 模型用时 = 3000 − 1000（含 TTFT）
+        assert_eq!(timing["llmMs"], 2000u64);
     }
 
     /// 骨架：`reply.ordinal` 必须反映该 text 在那条消息里的真实序号。
