@@ -719,10 +719,19 @@ func TestEnforceLogLimitsExtendedTables(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// 种子日期相对「现在」生成，避免写死绝对日期后随 statisticsRetentionDays
+	// （180 天）保留窗口滑动而变成时间炸弹：全部落在保留窗口内，统计表才不会被清。
+	now := time.Now().UTC()
+	dayTime := func(offset int) string {
+		return now.AddDate(0, 0, offset).Format("2006-01-02T15:04:05Z")
+	}
+	day := func(offset int) string {
+		return now.AddDate(0, 0, offset).Format("2006-01-02")
+	}
 	seedTimes := map[string][]string{
-		"github_repository_snapshots": {"2026-06-10T00:00:00Z", "2026-06-11T00:00:00Z", "2026-06-12T00:00:00Z"},
-		"ai_access_audit":             {"2026-06-10T00:00:00Z", "2026-06-11T00:00:00Z", "2026-06-12T00:00:00Z"},
-		"system_api_stats":            {"2026-06-10", "2026-06-11", "2026-06-12"},
+		"github_repository_snapshots": {dayTime(-2), dayTime(-1), dayTime(0)},
+		"ai_access_audit":             {dayTime(-2), dayTime(-1), dayTime(0)},
+		"system_api_stats":            {day(-2), day(-1), day(0)},
 	}
 	for table, times := range seedTimes {
 		for _, at := range times {
