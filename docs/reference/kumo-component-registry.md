@@ -2798,7 +2798,7 @@ Icon sub-component (wraps ComboboxBase)
           )}
           inputSide="right"
         />
-        <Combobox.Content className="max-h-[200px] min-w-auto overflow-y-auto">
+        <Combobox.Content className="max-h-[200px] overflow-y-auto">
           <Combobox.Empty />
           <Combobox.List>
             {(item: BotItem) => (
@@ -3066,7 +3066,7 @@ CommandPalette — accessible command palette / spotlight search overlay.
 
 **Colors (kumo tokens used):**
 
-`bg-kumo-base`, `bg-kumo-elevated`, `bg-kumo-overlay`, `bg-kumo-warning`, `ring-kumo-brand`, `ring-kumo-hairline`, `text-kumo-default`, `text-kumo-subtle`
+`bg-kumo-base`, `bg-kumo-elevated`, `bg-kumo-fill`, `bg-kumo-overlay`, `bg-kumo-warning`, `ring-kumo-brand`, `ring-kumo-hairline`, `text-kumo-default`, `text-kumo-subtle`
 
 **Examples:**
 
@@ -4124,6 +4124,7 @@ SubContent sub-component
 Content sub-component
 
 Props:
+- `align`: "start" | "center" | "end" [default: "end"] - How to align the menu against the trigger. Override to `start` or `center` when needed.
 - `sideOffset`: number [default: 8] - Distance in pixels from the trigger.
 - `container`: PortalContainer - Container element for the portal. Use this to render inside a Shadow DOM or custom container.
 
