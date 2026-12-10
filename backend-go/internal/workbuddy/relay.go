@@ -244,15 +244,18 @@ const maxAccountAttempts = 3
 //   - least-consumed（默认）：站点时区「今天已消耗 credit 最少」的可用账号
 //     （消耗相同取列表序靠前者），按实际计费额度自然拉平各账号消耗；
 //   - first：列表首个可用账号，其余作主备，行为最可预期；
-//   - round-robin：从上次位置继续向后轮询，请求均匀分摊。
+//   - round-robin：从上次位置继续向后轮询，请求均匀分摊；
+//   - priority：先按上面的默认策略（least-consumed）选，但**先只在
+//     「该模型在该账号区域明确免费」的账号里选**，免费层没有可用账号时才退回
+//     全部账号（见 priorityselect.go）。
 //
-// 三种策略都跳过本次请求已尝试过的账号、在该 model 上被限流的
+// 所有策略都跳过本次请求已尝试过的账号、在该 model 上被限流的
 // 账号，以及不提供该模型区域外的账号（区域过滤）。权重来自内存快照，选号本身不查库。
 //
 // 一个可用账号都没有时，再试着刷新「已过期但可刷新」的账号（对应设置页的
 // 「扫码登录 + 自动刷新」语义）。
 func (s *Service) pickAccount(ctx context.Context, model string, tried map[string]bool) (Account, bool) {
-	if acc, ok := s.pickByStrategy(model, tried); ok {
+	if acc, ok := s.pickByStrategy(ctx, model, tried); ok {
 		return acc, true
 	}
 	if acc, ok := s.refreshFirstStaleAccount(ctx, model, tried); ok {
@@ -262,15 +265,64 @@ func (s *Service) pickAccount(ctx context.Context, model string, tried map[strin
 }
 
 // pickByStrategy 按配置的策略从符合硬条件的候选里选号。
-func (s *Service) pickByStrategy(model string, tried map[string]bool) (Account, bool) {
-	switch normalizeStrategy(s.Settings().AccountStrategy) {
-	case strategyFirst:
-		return s.pickFirst(model, tried)
-	case strategyRoundRobin:
-		return s.pickRoundRobin(model, tried)
-	default:
-		return s.pickLeastConsumed(s.Settings().Accounts, model, tried)
+//
+// 这里统一处理「免费优先」那层：只有 strategyPriority 会先取免费候选，
+// 其余策略的免费候选就是全部候选，行为与改造前完全一致。
+func (s *Service) pickByStrategy(ctx context.Context, model string, tried map[string]bool) (Account, bool) {
+	accounts := s.Settings().Accounts
+	cands := s.eligibleCandidates(accounts, model, tried)
+	if len(cands) == 0 {
+		return Account{}, false
 	}
+	return s.pickFromCandidates(ctx, accounts, cands, model)
+}
+
+// pickFromCandidates 在已筛过硬条件的候选里按策略选一个。
+//
+// 免费优先的实现：strategyPriority 时先算一层「免费档」候选；免费档非空就只在
+// 它里面按常用策略选（least-consumed 拉平同档内消耗），免费档为空（全部不可用 /
+// 被限流 / 本次已试过）就退回全部候选。绝不因「想让请求走免费」而失败。
+func (s *Service) pickFromCandidates(ctx context.Context, accounts []Account, cands []accountpick.Candidate, model string) (Account, bool) {
+	strategy := normalizeStrategy(s.Settings().AccountStrategy)
+	if strategy == strategyPriority {
+		if free := s.priorityOrderCandidates(ctx, accounts, cands, model); len(free) > 0 {
+			// 免费档内部统一走 least-consumed：免费额度用完后 credit 会回涨，
+			// 届时自动回到按消耗拉平，不会让同一个免费账号被无限薅。
+			return s.pickLeastConsumedOf(accounts, free)
+		}
+		strategy = strategyLeastConsumed
+	}
+	switch strategy {
+	case strategyFirst:
+		return accounts[cands[0].Index], true
+	case strategyRoundRobin:
+		c, ok := s.rr.Pick(cands)
+		if !ok {
+			return Account{}, false
+		}
+		return accounts[c.Index], true
+	default:
+		return s.pickLeastConsumedOf(accounts, cands)
+	}
+}
+
+// pickLeastConsumedOf 在给定候选里挑「今天已消耗最少」的（消耗取自权重快照）。
+// 候选已经过硬条件筛选，这里只做权重比较，不再重复做可用性判定。
+func (s *Service) pickLeastConsumedOf(accounts []Account, cands []accountpick.Candidate) (Account, bool) {
+	if len(cands) == 0 {
+		return Account{}, false
+	}
+	s.creditDayMu.RLock()
+	defer s.creditDayMu.RUnlock()
+	best := cands[0]
+	bestUsed := s.creditDayUsed[accounts[best.Index].ID]
+	for _, c := range cands[1:] {
+		u := s.creditDayUsed[accounts[c.Index].ID]
+		if u < bestUsed {
+			best, bestUsed = c, u
+		}
+	}
+	return accounts[best.Index], true
 }
 
 // eligibleCandidates 收集符合硬条件（可用、未尝试、未被该模型限流、
@@ -293,30 +345,6 @@ func (s *Service) eligibleCandidates(accounts []Account, model string, tried map
 		cands = append(cands, accountpick.Candidate{ID: a.ID, Index: i})
 	}
 	return cands
-}
-
-// pickFirst 取列表序首个符合硬条件的账号。
-func (s *Service) pickFirst(model string, tried map[string]bool) (Account, bool) {
-	accounts := s.Settings().Accounts
-	cands := s.eligibleCandidates(accounts, model, tried)
-	if len(cands) == 0 {
-		return Account{}, false
-	}
-	return accounts[cands[0].Index], true
-}
-
-// pickRoundRobin 从上次位置继续向后轮询，符合硬条件的候选里选下一个。
-func (s *Service) pickRoundRobin(model string, tried map[string]bool) (Account, bool) {
-	accounts := s.Settings().Accounts
-	cands := s.eligibleCandidates(accounts, model, tried)
-	if len(cands) == 0 {
-		return Account{}, false
-	}
-	c, ok := s.rr.Pick(cands)
-	if !ok {
-		return Account{}, false
-	}
-	return accounts[c.Index], true
 }
 
 // refreshFirstStaleAccount 找出第一个「未停用、有 refresh token、token 已失效

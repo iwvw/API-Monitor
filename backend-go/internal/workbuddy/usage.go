@@ -38,6 +38,10 @@ type usageDelta struct {
 	completionTokens int64
 	cachedTokens     int64
 	credit           float64
+	// zeroCredit 是「上游报告了 credit 字段、但值为 0」的请求数。
+	// 用来区分「免费调用」与「上游没上报扣费」：后者 credit 也是 0 却没有计入，
+	// 直接看合计里的 credit=0 分不出是免费还是没数据。只为面板展示，不参与选号。
+	zeroCredit int64
 }
 
 func (d *usageDelta) add(o *usageDelta) {
@@ -46,6 +50,7 @@ func (d *usageDelta) add(o *usageDelta) {
 	d.completionTokens += o.completionTokens
 	d.cachedTokens += o.cachedTokens
 	d.credit += o.credit
+	d.zeroCredit += o.zeroCredit
 }
 
 // usageCreditKeys 是「本次扣费」的候选字段名。实测 CodeBuddy 用 `credit`；
@@ -167,6 +172,9 @@ func (s *Service) recordUsage(ctx context.Context, accountID, model string, usag
 		cachedTokens:     usageCachedTokens(usage),
 		credit:           credit,
 	}
+	if creditPresent && credit <= 0 {
+		delta.zeroCredit = 1
+	}
 	// 完全没有可用数字时不计入，避免脏数据把"调用数"虚增。
 	if delta.promptTokens == 0 && delta.completionTokens == 0 && !creditPresent {
 		return
@@ -259,34 +267,15 @@ func (s *Service) refreshCreditDaySnapshot(ctx context.Context) {
 //
 // tried 记录本次请求已经尝试过的账号，跳过它们是为了在同一请求内换号（否则重试会
 // 反复命中同一个账号）。传 nil 表示不限制。
+//
+// 实现走 pickFromCandidates：硬条件筛选与权重比较只有一份，priority 策略的
+// 「免费层内也按消耗拉平」复用的就是这里的权重逻辑。
 func (s *Service) pickLeastConsumed(accounts []Account, model string, tried map[string]bool) (Account, bool) {
-	s.creditDayMu.RLock()
-	defer s.creditDayMu.RUnlock()
-	bestIdx := -1
-	bestUsed := 0.0
-	for i, a := range accounts {
-		if !accountAvailable(a) {
-			continue
-		}
-		if tried != nil && tried[a.ID] {
-			continue
-		}
-		if model != "" && s.inModelLimit(a.ID, model) {
-			continue
-		}
-		// 区域过滤：账号所属区域必须提供该模型（国际独有模型只在国际账号上选）。
-		if !s.accountServesModel(a, model) {
-			continue
-		}
-		u := s.creditDayUsed[a.ID]
-		if bestIdx < 0 || u < bestUsed {
-			bestIdx, bestUsed = i, u
-		}
-	}
-	if bestIdx < 0 {
+	cands := s.eligibleCandidates(accounts, model, tried)
+	if len(cands) == 0 {
 		return Account{}, false
 	}
-	return accounts[bestIdx], true
+	return s.pickLeastConsumedOf(accounts, cands)
 }
 
 // recordUsageFromChunk 从**已清洗归一**的 chunk 里取 usage 记账。
@@ -340,17 +329,18 @@ func (s *Service) flushUsage(ctx context.Context) {
 	for k, v := range pend {
 		if _, err := db.ExecContext(ctx, `
 			INSERT INTO workbuddy_usage_daily
-				(day, account_id, model, requests, prompt_tokens, completion_tokens, cached_tokens, credit, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+				(day, account_id, model, requests, prompt_tokens, completion_tokens, cached_tokens, credit, zero_credit_requests, updated_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(day, account_id, model) DO UPDATE SET
 				requests = requests + excluded.requests,
 				prompt_tokens = prompt_tokens + excluded.prompt_tokens,
 				completion_tokens = completion_tokens + excluded.completion_tokens,
 				cached_tokens = cached_tokens + excluded.cached_tokens,
 				credit = credit + excluded.credit,
+				zero_credit_requests = zero_credit_requests + excluded.zero_credit_requests,
 				updated_at = excluded.updated_at`,
 			k.day, k.accountID, k.model,
-			v.requests, v.promptTokens, v.completionTokens, v.cachedTokens, v.credit, now); err != nil {
+			v.requests, v.promptTokens, v.completionTokens, v.cachedTokens, v.credit, v.zeroCredit, now); err != nil {
 			if failed == nil {
 				failed = map[usageKey]*usageDelta{}
 			}
@@ -380,6 +370,10 @@ type usageTotals struct {
 	CompletionTokens int64   `json:"completionTokens"`
 	CachedTokens     int64   `json:"cachedTokens"`
 	Credit           float64 `json:"credit"`
+	// ZeroCreditRequests 是上游报告 credit=0 的请求数（免费调用；
+	// 上游没上报 credit 字段的请求不计入）。credit 合计恰为 0 时，
+	// 靠它区分「都是免费」与「根本没有扣费数据」。
+	ZeroCreditRequests int64 `json:"zeroCreditRequests"`
 	// CacheHitRate 是缓存命中占输入的比例（0~1）；无输入时为 0。
 	CacheHitRate float64 `json:"cacheHitRate"`
 }
@@ -397,13 +391,14 @@ func (t *usageTotals) finish() {
 // scanUsageTotals 从一行聚合结果扫描出合计值。
 func scanUsageTotals(scan func(...any) error) (usageTotals, error) {
 	var t usageTotals
-	err := scan(&t.Requests, &t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.Credit)
+	err := scan(&t.Requests, &t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.Credit, &t.ZeroCreditRequests)
 	t.finish()
 	return t, err
 }
 
 const usageTotalsColumns = `COALESCE(SUM(requests),0), COALESCE(SUM(prompt_tokens),0),
-	COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0), COALESCE(SUM(credit),0)`
+	COALESCE(SUM(completion_tokens),0), COALESCE(SUM(cached_tokens),0), COALESCE(SUM(credit),0),
+	COALESCE(SUM(zero_credit_requests),0)`
 
 // handleUsage 返回按账号/模型/日期聚合的实际用量与扣费。
 // 查询范围是「站点时区下的最近 N 天」，N 由 ?days= 控制（1~90，默认 7）。
@@ -461,7 +456,7 @@ func (s *Service) handleUsage(w http.ResponseWriter, r *http.Request) {
 		for rows.Next() {
 			var key string
 			var t usageTotals
-			if err := rows.Scan(&key, &t.Requests, &t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.Credit); err != nil {
+			if err := rows.Scan(&key, &t.Requests, &t.PromptTokens, &t.CompletionTokens, &t.CachedTokens, &t.Credit, &t.ZeroCreditRequests); err != nil {
 				return nil, err
 			}
 			t.finish()
@@ -472,6 +467,7 @@ func (s *Service) handleUsage(w http.ResponseWriter, r *http.Request) {
 			item["cachedTokens"] = t.CachedTokens
 			item["credit"] = t.Credit
 			item["cacheHitRate"] = t.CacheHitRate
+			item["zeroCreditRequests"] = t.ZeroCreditRequests
 			out = append(out, item)
 		}
 		return out, rows.Err()

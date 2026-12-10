@@ -33,16 +33,35 @@ func (s *Service) catalog(ctx context.Context) []ModelInfo {
 	if merged == nil {
 		return s.modelsInternal()
 	}
+	s.storeCatalogSnapshot(merged, sets)
+	// 目录刷新后同步到已接入网关端点的 models 列。目录是动态的，
+	// 只靠「接入那一刻」写一次的话，先接入后拉目录的场景会长期停在空列表。
+	go s.writeLinkedEndpointModels(context.Background(), s.prefixModelNames(modelIDsOf(merged)))
+	return merged
+}
+
+// storeCatalogSnapshot 把一次回源结果同时写进三份缓存：合并视图、各区域原始目录、
+// 供选号过滤的区域模型集合。catalog 回源后与后台刷新共用这一处，避免两边各写一遍
+// 而漏掉某一项（区域模型集合漏写会让「该区域是否提供该模型」长期停在旧值）。
+// 返回本次写入的合并目录。
+func (s *Service) storeCatalogSnapshot(merged []ModelInfo, sets map[string][]ModelInfo) []ModelInfo {
 	s.modelMu.Lock()
 	s.modelCache = merged
 	s.modelCacheAt = time.Now()
 	s.modelCacheByRegion = sets
 	s.regionModelSet = buildRegionModelSet(sets)
 	s.modelMu.Unlock()
-	// 目录刷新后同步到已接入网关端点的 models 列。目录是动态的，
-	// 只靠「接入那一刻」写一次的话，先接入后拉目录的场景会长期停在空列表。
-	go s.writeLinkedEndpointModels(context.Background(), s.prefixModelNames(modelIDsOf(merged)))
 	return merged
+}
+
+// containsRegion 判断区域列表里是否含某个区域。
+func containsRegion(list []string, region string) bool {
+	for _, r := range list {
+		if normalizeRegion(r) == normalizeRegion(region) {
+			return true
+		}
+	}
+	return false
 }
 
 // regionModelSetFor 返回某区域的模型集合（无则 nil）。仅测试与诊断用。
@@ -179,7 +198,12 @@ func mergeCatalogs(byRegion map[string][]ModelInfo) []ModelInfo {
 		for _, m := range byRegion[region] {
 			if i > 0 {
 				if idx, ok := index[m.ID]; ok {
-					merged[idx].IDRegions = append(merged[idx].IDRegions, region)
+					// 同一 id 在多个区域都可能出现：IDRegions 只在第一次出现时登记，
+					// 重复出现（如办公版补上来的条目）不再重复追加，否则前端「仅该
+					// 区域提供」之类的判定会看到重复的区域名。
+					if !containsRegion(merged[idx].IDRegions, region) {
+						merged[idx].IDRegions = append(merged[idx].IDRegions, region)
+					}
 					// 同一 id 在不同区域可能带**不同**的思考能力 / 促销 / 套餐门槛：
 					// 促销与套餐门槛目前只有国际版下发，合并时若按「国内版打底、
 					// 其它区域只记区域名」处理，这些信息就永远不可见；思考能力丢掉
@@ -400,6 +424,28 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		if st, ok := limitStats[m.ID]; ok {
 			entry["limit"] = st
 		}
+		// 逐区域计费档位：回答「这个模型在每个区域是不是免费」——
+		// 模型列表按区域分 tab 展示，前端据此给模型打「免费」标注，
+		// 并与「免费模型优先」选号策略的判定同源（regionModelBillingTier）。
+		billing := make(map[string]string, len(regionOrder))
+		now := time.Now()
+		s.modelMu.Lock()
+		rawByRegion := s.modelCacheByRegion
+		s.modelMu.Unlock()
+		for _, region := range regionOrder {
+			if !routable[region][m.ID] {
+				continue
+			}
+			switch regionModelBillingTier(rawByRegion, region, m.ID, now) {
+			case billingFree:
+				billing[region] = "free"
+			case billingMetered:
+				billing[region] = "metered"
+			default:
+				billing[region] = "unknown"
+			}
+		}
+		entry["billingPriority"] = billing
 		out = append(out, entry)
 	}
 	responseJSON(w, map[string]interface{}{

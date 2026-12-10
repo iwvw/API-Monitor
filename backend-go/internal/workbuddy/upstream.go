@@ -155,6 +155,9 @@ func randomNonce() string {
 // -----------------------------------------------------------------------------
 
 // ModelInfo 是模型目录里的一项（映射自上游 /v3/config 的模型条目）。
+//
+// 注意 credits 三态：上游对同一个模型可能给「倍率」「x0.00」或**完全不给该字段**
+// （办公版整份目录都不给）。不给 ≠ 免费，见 priorityselect.go 的判定规则。
 type ModelInfo struct {
 	ID                string `json:"id"`
 	DisplayName       string `json:"displayName,omitempty"`
@@ -826,8 +829,84 @@ func (s *Service) refreshAccessToken(ctx context.Context, acc *Account) error {
 // supportsToolCall、onlyReasoning、maxAllowedSize 与中文描述，仅供展示。
 func (s *Service) fetchCatalog(ctx context.Context, region string) ([]ModelInfo, error) {
 	region = normalizeRegion(region)
+	models, err := s.fetchCatalogAt(ctx, region, region)
+	if err != nil {
+		return nil, err
+	}
+	// 办公版（wb）目录不返回任何 credits 字段。办公版与国内版（cn）同域同模型
+	// 命名空间（见 buildRegionModelSet 的说明），计费口径也一致；用 cn 目录补齐
+	// 办公版条目**自己缺失**的 credits，才能回答「这个模型在办公版账号上是否免费」。
+	// 只补缺席字段：办公版自己给了值就用它自己的；cn 也拉不到时保持缺失（未知）。
+	//
+	// 补齐后 CreditsLabel 会带上 cn 的原始串，前端会把该区域标成「借自其它区域」，
+	// 这是既有语义、也是事实（办公版上游确实没下发），无需额外处理。
+	if region == regionWB {
+		models = fillWBModelBilling(ctx, s, models)
+	}
+	return models, nil
+}
+
+// fillWBModelBilling 用国内版（cn）目录补齐办公版条目的计费字段，并补上办公版
+// 目录里**完全没有列出**、但同域国内版有计费的模型条目。
+//
+// 为什么需要：办公版（wb）目录不返回任何 credits，且不列出全部可调用的模型
+// （实测 wb 41 条里没有 hy4flash-free，而 cn 有）。若不补，办公版账号跑这些
+// 模型会被判成「计费未知」，既不能与 cn 账号一起享受免费优先，也不能在面板上
+// 如实标注。wb 与 cn 同域同模型命名空间（见 buildRegionModelSet），按 id 对齐。
+//
+// 只补**办公版自己缺失**的信息：office 自己给了 credits 就用它自己的；cn 也
+// 拉不到时保持缺失（未知）。补齐后前端会把该区域标成「借自其它区域」，这是既有
+// 语义、也是事实（办公版上游确实没下发），无需额外处理。
+func fillWBModelBilling(ctx context.Context, s *Service, wbModels []ModelInfo) []ModelInfo {
+	if len(wbModels) == 0 {
+		return wbModels
+	}
+	cn, err := s.fetchCatalogAt(ctx, regionCN, regionCN)
+	if err != nil || len(cn) == 0 {
+		return wbModels
+	}
+	byID := make(map[string]ModelInfo, len(cn))
+	for _, m := range cn {
+		byID[m.ID] = m
+	}
+	seen := make(map[string]bool, len(wbModels))
+	for i := range wbModels {
+		seen[wbModels[i].ID] = true
+		if wbModels[i].CreditsParsed || wbModels[i].CreditsLabel != "" {
+			continue
+		}
+		if src, ok := byID[wbModels[i].ID]; ok {
+			wbModels[i].CreditsMultiplier = src.CreditsMultiplier
+			wbModels[i].CreditsLabel = src.CreditsLabel
+			wbModels[i].CreditsParsed = src.CreditsParsed
+		}
+	}
+	for _, m := range cn {
+		if seen[m.ID] {
+			continue
+		}
+		// 办公版没列出的模型：补一条只带计费信息的条目（上下文等能力以 cn 为准，
+		// 两者同域、能力一致）。它会在 mergeCatalogs 里并入同 id 条目的 wb 区域。
+		m.RegionMeta = nil
+		wbModels = append(wbModels, m)
+	}
+	return wbModels
+}
+
+// fetchCatalogAt 拉取指定区域的 /v3/config 目录。
+//
+// uaRegion 与该区域本身不同的唯一用法是办公版借用国内版目录的计费字段
+// （见 fetchCatalog）：国内版目录只对 CLI 身份下发 credits，桌面端 UA 拿到的
+// 「办公版目录」整份都没有该字段，因此补齐时必须以国内版的身份再拉一次。
+//
+// 注意：**不能按模型 id 把 cn 的倍率补进国际版同 id 条目**。实测
+// deepseek-v4.1-flash 在国内版是 x0.11 credits、在国际版是「免费促销 + x0.00」；
+// 两个区域同 id 却计价口径不同，跨区借值会把免费模型判成按倍率计费。
+func (s *Service) fetchCatalogAt(ctx context.Context, region, uaRegion string) ([]ModelInfo, error) {
+	region = normalizeRegion(region)
+	uaRegion = normalizeRegion(uaRegion)
 	headers := func(r *http.Request) {
-		commonHeaders(r, region)
+		commonHeaders(r, uaRegion)
 		r.Header.Set("X-User-Id", configProbeUID)
 		r.Header.Set("X-Product", "SaaS")
 	}

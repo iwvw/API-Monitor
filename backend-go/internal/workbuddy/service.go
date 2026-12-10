@@ -51,7 +51,12 @@ type Settings struct {
 	//   least-consumed —— 站点时区「今天已消耗 credit 最少」（默认；按实际计费额度拉平）
 	//   first          —— 固定用列表首个可用账号（主备，行为最可预期）
 	//   round-robin    —— 依次轮询，请求均匀分摊
+	//   priority       —— 上述任一策略 + 「账号 × 模型」计费优先级（免费模型优先走免费区域）
 	AccountStrategy string `json:"accountStrategy"`
+	// DisabledStrategies 是「不推荐 / 不想让人误选」的策略（取值为 normalizeStrategy
+	// 的规范值，见 strategy* 常量）。只影响前端下拉能否**新选**，已保存的
+	// AccountStrategy 不受影响（历史值照常生效），避免隐藏偏好顺手改掉现网配置。
+	DisabledStrategies []string `json:"disabledStrategies,omitempty"`
 	// CompressUpstream 控制「本插件 → 上游」的请求体是否 gzip 压缩。
 	// 长上下文对话的请求体常达数百 KB ~ 数 MB，而这类文本（代码/日志/JSON）
 	// 压缩比普遍在 10x 以上；上游会照常解压（已实测 gzip/deflate 行为，见
@@ -69,6 +74,10 @@ const (
 	strategyLeastConsumed = "least-consumed"
 	strategyFirst         = "first"
 	strategyRoundRobin    = "round-robin"
+	// strategyPriority 在「常用策略」的结果之上再加一层「账号 × 模型」计费优先级：
+	// 同一模型若在某个区域的目录里是免费的（倍率 0 或免费促销），就把请求先交给
+	// 该区域的账号，免费通道不可用时再退回普通策略。详见 priorityselect.go。
+	strategyPriority = "priority"
 )
 
 // normalizeStrategy 归一化策略值，未知值回落到默认的 least-consumed。
@@ -78,9 +87,58 @@ func normalizeStrategy(v string) string {
 		return strategyFirst
 	case strategyRoundRobin:
 		return strategyRoundRobin
+	case strategyPriority:
+		return strategyPriority
 	default:
 		return strategyLeastConsumed
 	}
+}
+
+// allowedStrategies 返回当前「可以永久选用」的策略。
+// DisabledStrategies 里的值只控制前端能否**新选**，历史已选中的值照常生效
+// （见 normalizeStrategy），避免用户把偏好藏起来之后现有配置被迫回退到默认。
+func (s *Settings) allowedStrategies() map[string]bool {
+	disabled := map[string]bool{}
+	for _, v := range s.DisabledStrategies {
+		disabled[normalizeStrategy(v)] = true
+	}
+	out := map[string]bool{}
+	for _, v := range []string{strategyLeastConsumed, strategyFirst, strategyRoundRobin, strategyPriority} {
+		if !disabled[v] {
+			out[v] = true
+		}
+	}
+	return out
+}
+
+// strategyValues 是全部合法策略（固定顺序，供前端下拉使用）。
+var strategyValues = []string{strategyLeastConsumed, strategyFirst, strategyRoundRobin, strategyPriority}
+
+// normalizeStrategyList 把禁用策略名单归一成规范值并去重；空集返回 nil。
+func normalizeStrategyList(list []string) []string {
+	if len(list) == 0 {
+		return nil
+	}
+	known := map[string]bool{}
+	for _, v := range strategyValues {
+		known[v] = true
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(list))
+	for _, v := range list {
+		n := normalizeStrategy(v)
+		// normalizeStrategy 会把未知值吞成默认策略，这里不能据此收录——
+		// 只收一开始就是合法取值的项，避免"写错一个字=把默认策略禁用掉"。
+		if !known[strings.ToLower(strings.TrimSpace(v))] || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func defaultSettings() Settings {
@@ -195,6 +253,11 @@ type Service struct {
 	// rr 是 round-robin 策略的轮询游标（按原始列表下标锚定）。
 	rr accountpick.Cursor
 
+	// 「账号 × 模型」计费优先级的判定缓存（见 priorityselect.go）。
+	// 目录 10 分钟刷新一次，期间选号每个请求都要用，不能每次扫全表。
+	modelPriorityMu sync.Mutex
+	modelPriority   *modelPriorityCache
+
 	// intlSessions 是国际版网页 session Cookie 的进程内缓存（按账号 ID）。
 	// 只放内存、不落盘：Cookie 绑定账号身份，落盘会让备份/导出带上额外凭据。
 	intlSessionMu sync.Mutex
@@ -264,12 +327,17 @@ func (s *Service) open(ctx context.Context) (*sql.DB, error) {
 		completion_tokens INTEGER NOT NULL DEFAULT 0,
 		cached_tokens INTEGER NOT NULL DEFAULT 0,
 		credit REAL NOT NULL DEFAULT 0,
+		zero_credit_requests INTEGER NOT NULL DEFAULT 0,
 		updated_at TEXT NOT NULL,
 		PRIMARY KEY (day, account_id, model)
 	)`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("workbuddy ensure usage schema: %w", err)
 	}
+	// 存量库补列：zero_credit_requests 是后加的「上游报告了 credit=0 的请求数」，
+	// 只为面板展示「免费调用」用。ALTER 重复执行会报 duplicate column，忽略即可。
+	_, _ = db.ExecContext(ctx, `ALTER TABLE workbuddy_usage_daily
+		ADD COLUMN zero_credit_requests INTEGER NOT NULL DEFAULT 0`)
 	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS workbuddy_diagnostics (
 		id INTEGER PRIMARY KEY CHECK (id = 1),
 		data TEXT NOT NULL,
@@ -339,6 +407,8 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 		next.Accounts = []Account{}
 	}
 	next.AccountStrategy = normalizeStrategy(next.AccountStrategy)
+	// 禁用策略名单按规范值去重；空集写成 nil 便于 JSON 里彻底省略。
+	next.DisabledStrategies = normalizeStrategyList(next.DisabledStrategies)
 	s.mu.RLock()
 	oldPrefix := s.settings.ModelPrefix
 	s.mu.RUnlock()
@@ -753,9 +823,47 @@ func (s *Service) publicSettings() map[string]interface{} {
 		"autoCheckin":      st.autoCheckinEnabled(),
 		"autoActivity":     st.autoActivityEnabled(),
 		"accountStrategy":  normalizeStrategy(st.AccountStrategy),
+		"strategyOptions":  s.strategyOptions(),
 		"compressUpstream": st.compressUpstreamEnabled(),
 		"accounts":         views,
 	}
+}
+
+// strategyOptions 返回前端策略下拉的完整选项。
+//
+// options 只含未被 DisabledStrategies 隐藏的项，removed 是被隐藏的项——
+// 前端据此区分「从来没提供过」与「被有意隐藏」，后者不会出现在下拉里；
+// 当前已选中的策略即便被隐藏也会单独保留在 options 里（标记 disabled），
+// 否则下拉会因为值不在选项中而显示空白，看起来像配置丢了。
+func (s *Service) strategyOptions() map[string]interface{} {
+	st := s.Settings()
+	allowed := st.allowedStrategies()
+	current := normalizeStrategy(st.AccountStrategy)
+	options := make([]map[string]interface{}, 0, len(strategyValues))
+	removed := make([]string, 0)
+	for _, v := range strategyValues {
+		if allowed[v] {
+			options = append(options, map[string]interface{}{"value": v, "label": strategyLabels[v]})
+			continue
+		}
+		removed = append(removed, v)
+		if v == current {
+			options = append(options, map[string]interface{}{"value": v, "label": strategyLabels[v], "disabled": true})
+		}
+	}
+	return map[string]interface{}{
+		"options": options,
+		"removed": removed,
+		"default": strategyLeastConsumed,
+	}
+}
+
+// strategyLabels 是各策略的中文名（与前端下拉文案保持一致）。
+var strategyLabels = map[string]string{
+	strategyLeastConsumed: "按今日消耗",
+	strategyFirst:         "固定首个可用",
+	strategyRoundRobin:    "轮询",
+	strategyPriority:      "免费模型优先",
 }
 
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
