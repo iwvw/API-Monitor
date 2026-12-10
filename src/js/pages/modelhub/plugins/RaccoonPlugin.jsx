@@ -8,6 +8,11 @@ import { getAuthHeaders, formatCompact } from '../utils.js';
 
 const API = '/api/raccoon';
 
+// claimableHint：2026-12-09 起小浣熊每日积分改成「客户端内点领取 + 人机验证」，
+// 服务端无法代答验证码，只能提示用户去官方入口手动领取。
+const claimableHint =
+  '今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版（资源用量 › 积分明细）点「每日积分领取」，完成验证后到账';
+
 const fmtLeft = seconds => {
   const left = Number(seconds) || 0;
   if (left <= 0) return '';
@@ -575,8 +580,13 @@ export function RaccoonPlugin() {
       const data = await res.json();
       if (!res.ok || !data?.success) throw new Error(data?.error || '签到失败');
       if (Array.isArray(data.results)) {
-        const ok = data.results.filter(r => r.success).length;
+        const ok = data.results.filter(r => r.success && r.status !== 'claimable').length;
+        // 2026-12 起每日积分需人工过人机验证，claimable 不是失败，单独提示去哪儿领。
+        const claimable = data.results.filter(r => r.status === 'claimable').length;
         toast.success(`签到完成：${ok}/${data.results.length} 成功`);
+        if (claimable) toast.warning(claimableHint, { timeout: 12000 });
+      } else if (data.status === 'claimable') {
+        toast.warning(data.message || claimableHint, { timeout: 12000 });
       } else {
         toast.success(data.message || '签到完成');
       }

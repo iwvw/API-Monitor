@@ -35,6 +35,7 @@ const WORKBUDDY_ACCOUNT_COLUMNS = [
 const WORKBUDDY_USAGE_ACCOUNT_COLUMNS = [
   { id: 'account', role: 'primary', grow: 1 },
   { id: 'calls', role: 'count', align: 'center' },
+  { id: 'free', role: 'count', align: 'center' },
   { id: 'prompt', role: 'count', align: 'center' },
   { id: 'completion', role: 'count', align: 'center' },
   { id: 'cached', role: 'count', align: 'center' },
@@ -44,6 +45,7 @@ const WORKBUDDY_USAGE_ACCOUNT_COLUMNS = [
 const WORKBUDDY_USAGE_MODEL_COLUMNS = [
   { id: 'model', role: 'primary', grow: 1 },
   { id: 'calls', role: 'count', align: 'center' },
+  { id: 'free', role: 'count', align: 'center' },
   { id: 'prompt', role: 'count', align: 'center' },
   { id: 'completion', role: 'count', align: 'center' },
   { id: 'cached', role: 'count', align: 'center' },
@@ -114,6 +116,21 @@ const fmtContext = value => {
 // 用量与扣费的展示格式：词元用万/亿压缩，扣费按量级保留 2~4 位小数
 // （credit 常是 0.03 这种小数，固定 2 位会全变成 0.03/0.00 看不出差异）。
 const fmtTokens = v => formatCompact(Number(v) || 0);
+// fmtFreeCalls 渲染「免费调用」列：上游 reported credit=0 的请求次数。
+// 0 次时显示「—」而不是 0，避免与「这一列不适用」混淆。
+const fmtFreeCalls = row => {
+  const n = Number(row?.zeroCreditRequests) || 0;
+  return n > 0 ? n : '—';
+};
+
+// freeCallsTitle 解释「免费调用」的统计口径：只数上游 usage 里带 credit 字段且为 0 的请求，
+// 上游干脆没上报 credit 的请求不计入（那样 credit 合计为 0 也不代表免费）。
+const freeCallsTitle = row => {
+  const n = Number(row?.zeroCreditRequests) || 0;
+  const total = Number(row?.requests) || 0;
+  return `上游 usage 报告 credit=0 的调用：${n} / ${total} 次（没上报 credit 字段的请求不计入）`;
+};
+
 const fmtCredit = v => {
   const n = Number(v) || 0;
   if (!(n > 0)) return '0';
@@ -182,6 +199,18 @@ const fmtCredits = (m, region) => {
   // 上游没下发倍率：办公版（wb）整份目录都没有 credits 字段，这不是拉取失败，
   // 需要在表头提示里区分开（见 creditsColumnHint）。
   return '—';
+};
+
+// modelBilling 取后端给出的「该模型在该区域的计费档位」：free / metered / unknown。
+//
+// 与倍率列**同源但不相同**：倍率是「合并视图的打底区域展示值」，这里由后端按
+// **该区域自己的上游目录**计算（见后端 priorityselect.go），也是「免费模型优先」
+// 选号策略的判定依据。两者会不一致（国际版 deepseek-v4.1-flash 的倍率在合并视图里
+// 是打底区域的 x0.11，实际却是免费），所以模型名旁边要单独打「免费」标注。
+const modelBilling = (m, region) => {
+  const map = m?.billingPriority;
+  if (!map || typeof map !== 'object') return '';
+  return map[normalizeRegion(region)] || '';
 };
 
 // creditsBorrowedInRegion 判断某模型在当前区域展示的倍率是否为「借自其它区域」。
@@ -858,6 +887,43 @@ export function WorkBuddyPlugin() {
     );
   }
 
+  // 选号策略选项：由后端 settings.strategyOptions 下发（含可隐藏策略的配置）。
+  //
+  // 「隐藏」某个策略只影响下拉里还能不能选到它：
+  //   ① Ctrl/⌘ + 点击标题 → 恢复一个被隐藏的策略；
+  //   ② 选中某项后按住 Alt + 点击标题 → 把当前选中的策略从隐藏名单移出。
+  // 用不可见的组合键而不是显式开关，是为了不让「隐藏」这件事出现在普通用户的界面上。
+  // 下拉项本身不加任何标记。
+  const strategyCfg = settings?.strategyOptions;
+  const strategyItems = Array.isArray(strategyCfg?.options) && strategyCfg.options.length
+    ? strategyCfg.options
+    : [
+        { value: 'priority', label: '免费模型优先' },
+        { value: 'least-consumed', label: '按今日消耗' },
+        { value: 'first', label: '固定首个可用' },
+        { value: 'round-robin', label: '轮询' },
+      ];
+  const hiddenStrategies = Array.isArray(strategyCfg?.removed) ? strategyCfg.removed : [];
+  // revealHidden 把某个策略从「隐藏」名单里移出并保存。
+  // 只提交 disabledStrategies 这一个字段（update 是浅合并，其余设置保持不动），
+  // 后端按规范化值保存，不会连带改动已选的 accountStrategy。
+  const revealStrategy = value => {
+    if (!value || !hiddenStrategies.includes(value)) return;
+    update({ disabledStrategies: hiddenStrategies.filter(v => v !== value) });
+  };
+  const onStrategyHintClick = e => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      revealStrategy(hiddenStrategies[0]);
+    }
+  };
+  const onStrategyHintMouseDown = e => {
+    if (e.altKey) {
+      e.preventDefault();
+      revealStrategy(settings?.accountStrategy);
+    }
+  };
+
   // 按区域拆分模型，并提供当前 tab 的列表与 tab 项（带数量徽标）。
   const modelGroups = modelsByRegion(models);
   const regionTabItems = MODEL_REGION_TABS.map(t => ({
@@ -958,18 +1024,18 @@ export function WorkBuddyPlugin() {
           <FieldRow title={<span title="站点时区 10 点自动上报一次对话活跃。国内版：点亮连登并解锁 first_buddy 任务。国际版：官方无签到接口，每日积分依赖「当日活跃」判定（Free 30 / Pro 50 积分，系统次日自动发放），因此这条上报就是国际版获取每日积分的途径。办公版企业账号不参与。">每日活跃上报</span>}>
             <Switch checked={settings?.autoActivity !== false} onCheckedChange={v => update({ autoActivity: v })} />
           </FieldRow>
-          <FieldRow title={<span title="多账号时的选号策略。按今日消耗（默认）：优先用站点时区今天已消耗 credit 最少的账号，按实际计费额度拉平消耗。固定首个：始终用列表第一个可用账号，其余作主备，行为最可预期。轮询：依次轮流，请求均匀分摊。三种都自动跳过已停用、token 过期、该模型限流中，以及该模型不提供的区域账号">选号策略</span>}>
+          <FieldRow title={<span
+            onClick={onStrategyHintClick}
+            onMouseDown={onStrategyHintMouseDown}
+            title="多账号时的选号策略。免费模型优先（推荐）：先只在「该模型在该账号区域明确免费」的账号里选（免费层内按今日消耗拉平），免费账号都不可用/被限流时才退回其它账号；模型没有免费入口时与按今日消耗完全一致。按今日消耗（默认）：优先用站点时区今天已消耗 credit 最少的账号，按实际计费额度拉平消耗。固定首个：始终用列表第一个可用账号，其余作主备，行为最可预期。轮询：依次轮流，请求均匀分摊。所有策略都自动跳过已停用、token 过期、该模型限流中，以及该模型不提供的区域账号"
+          >选号策略</span>}>
             <Select
               alignItemWithTrigger
               size="sm"
               className="w-44"
               value={settings?.accountStrategy || 'least-consumed'}
               onValueChange={v => update({ accountStrategy: v })}
-              items={[
-                { value: 'least-consumed', label: '按今日消耗' },
-                { value: 'first', label: '固定首个可用' },
-                { value: 'round-robin', label: '轮询' },
-              ]}
+              items={strategyItems}
               disabled={saving || accounts.length < 2}
             />
           </FieldRow>
@@ -1502,6 +1568,9 @@ export function WorkBuddyPlugin() {
                     <Table.Row className="h-8">
                       <Table.Head className="!px-2.5 !py-1.5">账号</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">调用</Table.Head>
+                      <Table.Head className="!px-2 !py-1.5 text-center">
+                        <span title="上游 usage 报告 credit=0 的调用次数（免费调用）；没上报 credit 字段的请求不计入">免费</span>
+                      </Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">输入</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">输出</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">缓存命中</Table.Head>
@@ -1518,6 +1587,9 @@ export function WorkBuddyPlugin() {
                         </Table.Cell>
                         <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-strong">
                           {row.requests}
+                        </Table.Cell>
+                        <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-subtle" title={freeCallsTitle(row)}>
+                          {fmtFreeCalls(row)}
                         </Table.Cell>
                         <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-subtle">
                           {fmtTokens(row.promptTokens)}
@@ -1543,6 +1615,9 @@ export function WorkBuddyPlugin() {
                   <Table.Row className="h-8">
                     <Table.Head className="!px-2.5 !py-1.5">模型</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">调用</Table.Head>
+                      <Table.Head className="!px-2 !py-1.5 text-center">
+                        <span title="上游 usage 报告 credit=0 的调用次数（免费调用）；没上报 credit 字段的请求不计入">免费</span>
+                      </Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">输入</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">输出</Table.Head>
                       <Table.Head className="!px-2 !py-1.5 text-center">缓存命中</Table.Head>
@@ -1559,6 +1634,9 @@ export function WorkBuddyPlugin() {
                         </Table.Cell>
                         <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-strong">
                           {row.requests}
+                        </Table.Cell>
+                        <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-subtle" title={freeCallsTitle(row)}>
+                          {fmtFreeCalls(row)}
                         </Table.Cell>
                         <Table.Cell className="!px-2 !py-1.5 text-center font-mono text-kumo-subtle">
                           {fmtTokens(row.promptTokens)}
@@ -1727,6 +1805,18 @@ export function WorkBuddyPlugin() {
                             {m.isDefault ? (
                               <Badge variant="info" className="!text-[0.7em] shrink-0" title="上游默认模型">
                                 默认
+                              </Badge>
+                            ) : null}
+                            {/* 计费档位按「该区域自己的上游目录」判定（后端 billingPriority），
+                                与倍率列的打底区域展示值不同源：国际版 deepseek-v4.1-flash 在合并
+                                视图里显示 x0.11，实际却是免费。「免费模型优先」选号正是按这里判定。 */}
+                            {modelBilling(m, activeRegionKey) === 'free' ? (
+                              <Badge
+                                variant="success"
+                                className="!text-[0.7em] shrink-0"
+                                title="该区域上游目录把此模型标为免费（倍率 0 或免费促销）。选号策略为「免费模型优先」时会优先把该模型的请求交给本区域账号"
+                              >
+                                免费
                               </Badge>
                             ) : null}
                             {regionTier(m, activeRegionKey) ? (
