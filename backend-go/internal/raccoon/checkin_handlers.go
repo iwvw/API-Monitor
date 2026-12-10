@@ -67,7 +67,10 @@ func (s *Service) checkinAll(ctx context.Context) []map[string]interface{} {
 		}
 		acc := a
 		acc.LastError = ""
-		acc.LastCheckinAt = time.Now().UTC().Format(time.RFC3339)
+		// claimable 是「积分在等用户过人机验证」，不算今天已签到，不能刷新签到时刻。
+		if result.Status == "success" || result.Status == "already" {
+			acc.LastCheckinAt = time.Now().UTC().Format(time.RFC3339)
+		}
 		_ = s.upsertAccount(ctx, acc)
 		results = append(results, item)
 	}
@@ -152,7 +155,10 @@ func (s *Service) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	acc.LastError = ""
-	acc.LastCheckinAt = time.Now().UTC().Format(time.RFC3339)
+	// claimable 表示积分还没领（等用户过验证码），不能算作今天已签到。
+	if result.Status == "success" || result.Status == "already" {
+		acc.LastCheckinAt = time.Now().UTC().Format(time.RFC3339)
+	}
 	_ = s.upsertAccount(ctx, acc)
 	responseJSON(w, map[string]interface{}{
 		"success": true,

@@ -30,12 +30,16 @@ func TestParseCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseCatalog error: %v", err)
 	}
-	if len(models) != 3 {
-		t.Fatalf("want 3 models, got %d: %+v", len(models), models)
+	// 上游目录 3 条 + 兜底的默认对话模型 raccoon-chat-ml-5-5。
+	if len(models) != 4 {
+		t.Fatalf("want 4 models, got %d: %+v", len(models), models)
 	}
 	byID := map[string]ModelInfo{}
 	for _, m := range models {
 		byID[m.ID] = m
+	}
+	if _, ok := byID["raccoon-chat-ml-5-5"]; !ok {
+		t.Error("missing fallback raccoon-chat-ml-5-5")
 	}
 	// 同名首次出现者胜。
 	if m, ok := byID["sn-glm-5-3-flash"]; !ok {

@@ -54,8 +54,8 @@ const billFetchRounds = 5
 
 // CheckinResult 是一次签到的结果（下发前端）。
 type CheckinResult struct {
-	// Status：success（本次领到）/ already（今天已领）/ skipped（无签到体系）
-	// / failed（失败，Error 非空）。
+	// Status：success（本次领到）/ already（今天已领）/ claimable（需人工验证领取）
+	// / skipped（无签到体系或暂未入账）/ failed（失败，Error 非空）。
 	Status string `json:"status"`
 	// Message 是人类可读的说明。
 	Message string `json:"message,omitempty"`
@@ -63,6 +63,42 @@ type CheckinResult struct {
 	Gained int64 `json:"gained,omitempty"`
 	// Popups 是上游下发的发放提示（原样透出，供前端展示）。
 	Popups json.RawMessage `json:"popups,omitempty"`
+}
+
+// dailyClaimHint 是「每日积分需人工领取」的提示（2026-12-09 起上游改成
+// 客户端内点「领取积分」+ 阿里云人机验证，服务端不能再替用户代领）。
+const dailyClaimHint = "今日每日积分待领取：请在今天 24:00 前到小浣熊客户端或网页版" +
+	"（https://xiaohuanxiong.com/work）「资源用量 › 积分明细」点「每日积分领取」，完成验证后到账"
+
+// claimStateOf 读取 setting_info 里的 daily_point_claim：
+//   - "claimable"：今天需要人工点「领取积分」并通过人机验证；
+//   - "claimed"：今天已领取；
+//   - ""：该账号/该天不走人工领取，按账单判定。
+//
+// 上游结构：{"enabled":true,"status":"claimable"|"claimed"}。
+func claimStateOf(data json.RawMessage) string {
+	if len(data) == 0 {
+		return ""
+	}
+	var payload struct {
+		DailyPointClaim *struct {
+			Enabled *bool  `json:"enabled"`
+			Status  string `json:"status"`
+		} `json:"daily_point_claim"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil || payload.DailyPointClaim == nil {
+		return ""
+	}
+	if payload.DailyPointClaim.Enabled != nil && !*payload.DailyPointClaim.Enabled {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(payload.DailyPointClaim.Status)) {
+	case "claimable":
+		return "claimable"
+	case "claimed":
+		return "claimed"
+	}
+	return ""
 }
 
 // checkinSupported 报告账号是否支持每日积分签到。
@@ -101,9 +137,42 @@ func (s *Service) dailyCheckin(ctx context.Context, acc Account) (CheckinResult,
 		return CheckinResult{Status: "already", Message: "今天已签到"}, nil
 	}
 
-	popups, err := s.triggerDailyGrant(ctx, &acc)
+	popups, claimState, err := s.triggerDailyGrant(ctx, &acc)
 	if err != nil {
 		return CheckinResult{}, err
+	}
+
+	// 2026-12-09 起上游把每日积分改成「客户端内点领取 + 人机验证」：setting_info
+	// 只下发 daily_point_claim 状态，不再自动发放。claimable 说明积分在等用户，
+	// 本服务不能也不会代答验证码，如实告知并给出去处即可。
+	if claimState == "claimed" {
+		// 到账可能是异步的：短重试一次，避免把「刚发还没落账」误报成失败。
+		var after []dailyGrant
+		for attempt := 0; attempt < 2; attempt++ {
+			if attempt > 0 {
+				select {
+				case <-ctx.Done():
+					return CheckinResult{}, ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
+			}
+			after, err = s.dailyGrants(ctx, &acc, today)
+			if err != nil {
+				continue
+			}
+			if len(after) > 0 {
+				break
+			}
+		}
+		if len(after) > 0 {
+			gained := sumGrantPoints(after)
+			msg := "签到成功，积分已发放"
+			if gained > 0 {
+				msg = fmt.Sprintf("签到成功，+%d 积分", gained)
+			}
+			return CheckinResult{Status: "success", Message: msg, Gained: gained, Popups: popups}, nil
+		}
+		return CheckinResult{Status: "success", Message: "今日每日积分已领取", Popups: popups}, nil
 	}
 
 	// 到账可能是异步的：短重试一次，避免把「刚发还没落账」误报成失败。
@@ -134,6 +203,10 @@ func (s *Service) dailyCheckin(ctx context.Context, acc Account) (CheckinResult,
 		} else {
 			result.Message = "签到成功，积分已发放"
 		}
+	case claimState == "claimable":
+		// 积分在等用户过验证码：既不是成功也不是失败，别把账号刷成红。
+		result.Status = "claimable"
+		result.Message = dailyClaimHint
 	case beforeErr != nil:
 		// 账单读不到：如实说明，不谎称成功也不报失败。
 		result.Status = "success"
@@ -141,7 +214,7 @@ func (s *Service) dailyCheckin(ctx context.Context, acc Account) (CheckinResult,
 	default:
 		// 账单可读且今天仍无记录：发放请求成功但没有到账记录。
 		result.Status = "skipped"
-		result.Message = "已触发每日积分发放，但今日暂未见入账记录（可能已由官方客户端领取）"
+		result.Message = "今日每日积分未入账（收入账单里还没有今天的每日发放），稍后重试或到客户端手动领取"
 	}
 	return result, nil
 }
@@ -163,26 +236,30 @@ func sumGrantPoints(grants []dailyGrant) int64 {
 	return total
 }
 
-// triggerDailyGrant 打一次 setting_info 触发每日积分发放，返回发放提示。
-func (s *Service) triggerDailyGrant(ctx context.Context, acc *Account) (json.RawMessage, error) {
+// triggerDailyGrant 打一次 setting_info 触发每日积分发放，返回发放提示与领取状态。
+//
+// 2026-12-09 起 setting_info 不再直接发放每日积分，改为下发 daily_point_claim
+// 供客户端弹「领取积分」；claimState 为 "claimable"/"claimed"，空串表示该账号
+// 不走人工领取（按账单判定）。
+func (s *Service) triggerDailyGrant(ctx context.Context, acc *Account) (json.RawMessage, string, error) {
 	status, data, err := s.doJSON(ctx, s.httpClientFor(acc.ID), http.MethodGet,
 		baseOrigin+settingInfoPath(""), nil, acc.AccessToken,
 		desktopHeaders(), 20*time.Second, maxCatalogBytes)
 	if err != nil {
-		return nil, fmt.Errorf("触发每日积分发放失败: %w", err)
+		return nil, "", fmt.Errorf("触发每日积分发放失败: %w", err)
 	}
 	if status < 200 || status >= 300 {
-		return nil, fmt.Errorf("触发每日积分发放失败: HTTP %d: %s", status, jsonMessage(data))
+		return nil, "", fmt.Errorf("触发每日积分发放失败: HTTP %d: %s", status, jsonMessage(data))
 	}
 	var resp struct {
 		Code *int            `json:"code"`
 		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, fmt.Errorf("每日积分响应解析失败: %w", err)
+		return nil, "", fmt.Errorf("每日积分响应解析失败: %w", err)
 	}
 	if resp.Code != nil && *resp.Code != 0 {
-		return nil, fmt.Errorf("触发每日积分发放失败: code=%d", *resp.Code)
+		return nil, "", fmt.Errorf("触发每日积分发放失败: code=%d", *resp.Code)
 	}
 	var payload struct {
 		Popups json.RawMessage `json:"point_grant_popups"`
@@ -194,9 +271,9 @@ func (s *Service) triggerDailyGrant(ctx context.Context, acc *Account) (json.Raw
 			"popups": payload.Popups,
 			"toast":  payload.Toast,
 		})
-		return combined, nil
+		return combined, claimStateOf(resp.Data), nil
 	}
-	return nil, nil
+	return nil, claimStateOf(resp.Data), nil
 }
 
 // dailyGrants 读取今天的积分发放记录（bills 接口，v2 路径）。
@@ -207,8 +284,10 @@ func (s *Service) dailyGrants(ctx context.Context, acc *Account, today string) (
 	)
 	for round := 0; round < billFetchRounds; round++ {
 		query := url.Values{}
+		// 只读收入账单：消费/过期条目会把当天的 daily_grant 挤出首页
+		// （v1 分页还会忽略 offset，热闹账号根本翻不到）。v2 支持 type=income。
 		query.Set("paging.limit", fmt.Sprintf("%d", checkinBillLimit))
-		query.Set("type", "all")
+		query.Set("type", "income")
 		if cursor != "" {
 			query.Set("cursor", cursor)
 		}
@@ -344,6 +423,7 @@ func desktopHeaders() map[string]string {
 	return map[string]string{
 		"Accept":             "application/json",
 		"X-Client-Platform":  "desktop",
+		"X-Client-Version":   "v1.0.0",
 		"X-Raccoon-Language": "zh",
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,63 @@ import (
 
 // maxChatBodyBytes 是对话请求体的大小上限（64MB）。
 const maxChatBodyBytes int64 = 64 << 20
+
+// restrictedCode 是上游风控「非官方客户端访问 / 异常调用」的业务码：
+// HTTP 429 + code 200109，账号被临时限制数小时且不支持提前恢复。
+const restrictedCode = 200109
+
+// restrictedCooldown 是 200109 限制的冷却时长：上游措辞是「几小时后自动解除」，
+// 官方插件按 3 小时处理。比真正恢复时刻短只会造成更多被拒的请求，反而加重风控。
+const restrictedCooldown = 3 * time.Hour
+
+// isRestrictedPayload 判断 429 响应体是否为 200109 风控限制，返回可读文案。
+//
+// 上游既可能把码放在顶层 code，也可能放在 error.code，或者在文案里写 [200109]。
+func isRestrictedPayload(body []byte) (bool, string) {
+	if len(body) == 0 {
+		return false, ""
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return strings.Contains(string(body), fmt.Sprintf("[%d]", restrictedCode)), truncate(string(body), 300)
+	}
+	codes := []json.RawMessage{payload["code"]}
+	if raw, ok := payload["error"]; ok {
+		var inner map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &inner); err == nil {
+			codes = append(codes, inner["code"])
+		}
+	}
+	for _, raw := range codes {
+		if jsonInt(rawToAny(raw)) == int64(restrictedCode) {
+			return true, jsonMessage(body)
+		}
+	}
+	if strings.Contains(string(body), fmt.Sprintf("[%d]", restrictedCode)) {
+		return true, jsonMessage(body)
+	}
+	return false, ""
+}
+
+// rawToAny 把 json.RawMessage 转成 jsonInt 能识别的值（数字或数字字符串）。
+func rawToAny(raw json.RawMessage) interface{} {
+	text := strings.TrimSpace(string(raw))
+	if text == "" {
+		return nil
+	}
+	if strings.HasPrefix(text, `"`) {
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return nil
+	}
+	var num json.Number
+	if err := json.Unmarshal(raw, &num); err == nil {
+		return num
+	}
+	return nil
+}
 
 // serveRelay 处理 /api/raccoon/v1/* 的中继请求。
 func (s *Service) serveRelay(w http.ResponseWriter, r *http.Request, stripped string) {
@@ -52,6 +110,10 @@ func (s *Service) serveRelayModels(w http.ResponseWriter, r *http.Request) {
 		}
 		if eff := m.effectiveMultiplier(); eff != nil {
 			entry["multiplier"] = *eff
+		}
+		if meta := thinkingMetaOf(m.Thinking); meta != nil {
+			entry["thinking"] = meta
+			entry["supported_parameters"] = []string{"reasoning", "include_reasoning"}
 		}
 		out = append(out, entry)
 	}
@@ -87,12 +149,17 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	// 剥掉前缀得到上游 id（无前缀时原样）。
 	upstreamModel := strings.TrimSpace(s.stripModelPrefix(clientModel))
-	// 剥离 reasoning_effort：上游默认档即最深思考，下发档位反而可能削弱（raccoon2api 观察）。
-	delete(fields, "reasoning_effort")
-
-	modelJSON, _ := json.Marshal(upstreamModel)
-	fields["model"] = json.RawMessage(modelJSON)
-	upstreamBody, err := json.Marshal(fields)
+	// 思考档位：上游不认 reasoning_effort，只认私有字段 raccoon_thinking_level。
+	// 已知该模型发布的档位时，把 reasoning_effort 落成对应 level 并删掉原字段；
+	// 理由见 thinking.go 顶部注释（带着 reasoning_effort 上游反而想得更少）。
+	var generic map[string]interface{}
+	if err := json.Unmarshal(body, &generic); err != nil {
+		writeOpenAIError(w, http.StatusBadRequest, "请求体序列化失败: "+err.Error(), "invalid_request_error")
+		return
+	}
+	applyThinkingLevel(generic, s.thinkingConfigOf(upstreamModel))
+	generic["model"] = upstreamModel
+	upstreamBody, err := json.Marshal(generic)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "请求体序列化失败: "+err.Error(), "invalid_request_error")
 		return
@@ -108,6 +175,14 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 	tried := map[string]bool{}
 	var lastStatus int
 	var lastErr error
+	// hitRestricted 记录本轮是否命中过上游风控限制（200109）：只有这种情况下
+	// 才需要把 Retry-After 设成整天级；普通 429 的冷却只有 cooldownDuration，
+	// 回一个 3 小时的 Retry-After 会让所有客户端把该模型整体停用很久。
+	hitRestricted := false
+	// credentialFailure 记录「有账号是凭据失效，而不是根本没有可用账号」：
+	// 用来区分 401（要用户重新登录）与 502（上游/网络故障）。
+	// （不取名字下划线形式：Go 链接器可能会把这种调试用局部名整个抹掉。）
+	credentialFailure := false
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, ok := s.pickAccount(tried)
@@ -118,10 +193,13 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if err := s.ensureToken(ctx, &acc); err != nil {
 			s.setCooldown(acc.ID, cooldownDuration)
 			s.markAccountError(ctx, acc.ID, err.Error())
+			if strings.Contains(err.Error(), "刷新 token 失败") || strings.Contains(err.Error(), "access_token") {
+				credentialFailure = true
+			}
 			lastErr = err
 			continue
 		}
-		resp, err := s.sendChat(ctx, acc, upstreamBody)
+		resp, err := s.sendChat(ctx, r, fields, acc, upstreamBody)
 		if err != nil {
 			s.setCooldown(acc.ID, cooldownDuration)
 			lastErr = err
@@ -137,7 +215,7 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 					lastErr = errors.New("账号 " + acc.ID + " 强制刷新失败：" + rerr.Error())
 					continue
 				}
-				resp, err = s.sendChat(ctx, acc, upstreamBody)
+				resp, err = s.sendChat(ctx, r, fields, acc, upstreamBody)
 				if err != nil {
 					s.setCooldown(acc.ID, cooldownDuration)
 					lastErr = err
@@ -162,7 +240,19 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 			lastErr = errors.New("上游返回 401：" + msg)
 			continue
 		case resp.StatusCode == http.StatusTooManyRequests:
+			// 429 有两种：风控限制（业务码 200109，账号被停用数小时）与普通限流。
+			// 前者不能按分钟重试（每次重试都是一次「异常调用」），必须按上游说的
+			// 时长冷却并如实把恢复时刻告诉调用方。
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
 			_ = resp.Body.Close()
+			if isRestricted, said := isRestrictedPayload(body); isRestricted {
+				s.setCooldown(acc.ID, restrictedCooldown)
+				s.markAccountError(ctx, acc.ID, "账号被上游临时限制（200109），已冷却 3 小时")
+				lastStatus = http.StatusTooManyRequests
+				hitRestricted = true
+				lastErr = errors.New("账号被上游临时限制：" + truncate(said, 300))
+				continue
+			}
 			s.setCooldown(acc.ID, cooldownDuration)
 			s.markAccountError(ctx, acc.ID, "上游返回 429，已冷却")
 			lastStatus = http.StatusTooManyRequests
@@ -184,26 +274,39 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 		lastErr = errors.New("没有可用账号")
 	}
 	if lastStatus == http.StatusTooManyRequests {
+		// Retry-After 按实际冷却时长给出：风控限制 3 小时，普通限流按 cooldownDuration。
+		retryAfter := cooldownDuration
+		if hitRestricted {
+			retryAfter = restrictedCooldown
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(int(retryAfter.Seconds())))
 		writeOpenAIError(w, http.StatusTooManyRequests,
-			"所有可用账号均被上游限流（429）："+lastErr.Error(), "rate_limit_error")
+			"所有可用账号均被上游限流或限制（429）："+lastErr.Error(), "rate_limit_error")
+		return
+	}
+	// 全部账号都因凭据失效而用不了时，502 会把调用方引向排错方向（以为是上游故障）。
+	// 明确返回 401 并写明需要重新登录，面板上也能一眼看清。
+	if credentialFailure {
+		writeOpenAIError(w, http.StatusUnauthorized,
+			"小浣熊账号凭据均已失效（access/refresh token 过期或被上游吊销），请到插件页重新登录："+lastErr.Error(),
+			"authentication_error")
 		return
 	}
 	writeOpenAIError(w, http.StatusBadGateway, lastErr.Error(), "upstream_error")
 }
 
 // sendChat 转发一次聊天请求（共享客户端，无总超时避免截断长回答）。
-func (s *Service) sendChat(ctx context.Context, acc Account, body []byte) (*http.Response, error) {
+//
+// 请求头按官方桌面客户端的形态设置（见 client.go）：旧实现带的
+// `User-Agent: api-monitor/raccoon-plugin` 会被上游风控判成「非官方客户端访问」
+// 并以 200109 停用账号数小时。
+func (s *Service) sendChat(ctx context.Context, r *http.Request, fields map[string]json.RawMessage, acc Account, body []byte) (*http.Response, error) {
 	url := llmBaseURI + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(string(body)))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "*/*")
-	if strings.TrimSpace(acc.AccessToken) != "" {
-		req.Header.Set("Authorization", "Bearer "+acc.AccessToken)
-	}
-	req.Header.Set("User-Agent", "api-monitor/raccoon-plugin")
+	applyRelayHeaders(req, r.Header, fields, acc.ID, acc.AccessToken)
 	return s.httpClientFor(acc.ID).Do(req)
 }
 

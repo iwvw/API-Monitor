@@ -10,8 +10,8 @@ import (
 	"strings"
 )
 
-// ModelInfo 是模型目录里的一项：上游模型名（即对外模型名，无别名映射）
-// 与实时倍率。能力标签、描述等元数据不再保留。
+// ModelInfo 是模型目录里的一项：上游模型名（即对外模型名，无别名映射）、
+// 实时倍率与思考档位。
 type ModelInfo struct {
 	ID string `json:"id"`
 	// BillingMultiplier 是标准倍率（billing_multiplier）。
@@ -19,6 +19,8 @@ type ModelInfo struct {
 	// BillingEffectiveMultiplier 是实时生效倍率（billing_effective_multiplier）。
 	// 用指针区分「上游明确给 0（免费）」与「上游未提供」。
 	BillingEffectiveMultiplier *float64 `json:"billingEffectiveMultiplier,omitempty"`
+	// Thinking 是该模型发布的思考档位（params.raccoon_thinking）；未发布时为 nil。
+	Thinking *ThinkingConfig `json:"thinking,omitempty"`
 }
 
 // effectiveMultiplier 返回实时倍率；上游未给时回落到标准倍率，均无则 nil。
@@ -27,6 +29,20 @@ func (m ModelInfo) effectiveMultiplier() *float64 {
 		return m.BillingEffectiveMultiplier
 	}
 	return m.BillingMultiplier
+}
+
+// thinkingConfigOf 按上游模型 id（可带前缀）查目录里的思考档位；找不到返回 nil。
+func (s *Service) thinkingConfigOf(model string) *ThinkingConfig {
+	name := strings.TrimSpace(s.stripModelPrefix(strings.TrimSpace(model)))
+	if name == "" {
+		return nil
+	}
+	for _, m := range s.catalog() {
+		if strings.EqualFold(m.ID, name) {
+			return m.Thinking
+		}
+	}
+	return nil
 }
 
 // isModelEnabled 判断给定模型名（可带前缀）是否启用。**白名单语义**：

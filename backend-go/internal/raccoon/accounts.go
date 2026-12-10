@@ -519,25 +519,43 @@ func (s *Service) pickAccount(exclude map[string]bool) (Account, bool) {
 	now := time.Now()
 	strategy := normalizeStrategy(st.AccountStrategy)
 
-	cands := make([]accountpick.Candidate, 0, len(st.Accounts))
-	byID := make(map[string]Account, len(st.Accounts))
-	for i, a := range st.Accounts {
-		byID[a.ID] = a
-		if exclude[a.ID] || !accountAvailable(a) || s.inCooldown(a.ID, now) {
+	// 两轮选号：先只从「过期/临期但还能刷新（有 refresh token）」的账号里挑，
+	// 让它们真正走到续期路径；这一轮若整轮都刷新失败，再回退到没有 refresh token
+	// 的过期账号，把清晰的上游错误报出去（而不是一句「没有可用账号」）。
+	// 不这样做的话，排在最前、没有 refresh token 的旧账号会把整轮选号直接刷空。
+	for _, allowRefreshable := range []bool{true, false} {
+		cands := make([]accountpick.Candidate, 0, len(st.Accounts))
+		byID := make(map[string]Account, len(st.Accounts))
+		for i, a := range st.Accounts {
+			if exclude[a.ID] || a.Disabled || s.inCooldown(a.ID, now) || !hasAccessToken(a) {
+				continue
+			}
+			byID[a.ID] = a
+			if tokenState(a) != "valid" {
+				refreshable := strings.TrimSpace(a.RefreshToken) != ""
+				if allowRefreshable != refreshable {
+					continue
+				}
+			}
+			cands = append(cands, accountpick.Candidate{ID: a.ID, Index: i})
+		}
+		if len(cands) == 0 {
 			continue
 		}
-		cands = append(cands, accountpick.Candidate{ID: a.ID, Index: i})
-	}
-	if len(cands) > 0 {
 		if strategy == accountpick.RoundRobin {
 			if c, ok := s.rr.Pick(cands); ok {
 				return byID[c.ID], true
 			}
-		} else {
-			return byID[cands[0].ID], true
+			continue
 		}
+		return byID[cands[0].ID], true
 	}
 	return Account{}, false
+}
+
+// hasAccessToken 报告账号是否持有 access token（过期也算有：可走续期）。
+func hasAccessToken(a Account) bool {
+	return a.ID != "" && strings.TrimSpace(a.AccessToken) != ""
 }
 
 func (s *Service) inCooldown(id string, now time.Time) bool {

@@ -51,13 +51,16 @@ func sharedHTTPClient() *http.Client {
 }
 
 // httpClientFor 返回本次出网要用的客户端：配置了代理池时经 ProxyPoolSelector 选出口。
+//
+// 走代理池时，出口失败一律 fail-closed（不回退直连）：直连会暴露本机 IP，
+// 而小浣熊按 IP 做风控。拿不到出口时返回带固定错误的客户端，由调用方如实报错。
 func (s *Service) httpClientFor(sessionKey string) *http.Client {
 	poolID := strings.TrimSpace(s.Settings().ProxyPoolID)
 	if poolID == "" {
 		return sharedHTTPClient()
 	}
 	if s.externalPool == nil {
-		return errClient(fmt.Errorf("代理池已配置但未初始化选择器"))
+		return errClient(fmt.Errorf("代理池已配置但未初始化选择器（非 server 注入模式，已拒绝直连）"))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -305,7 +308,24 @@ func stripBearer(value string) string {
 }
 
 // fetchBalance 查询积分余额（GET {points_base}/balance）。
+//
+// 上游 /points/v1/balance 对 oauth token 恒 403（官方网页端也一样，magpie
+// plugins#520），此时回退到 /api/web/office/v3/setting_info 读同一个数
+// （available_points），这也是官方客户端打开时本来就会打的接口。
 func (s *Service) fetchBalance(ctx context.Context, token string) (*Balance, error) {
+	bal, err := s.fetchBalanceV1(ctx, token)
+	if err == nil {
+		return bal, nil
+	}
+	fallback, ferr := s.fetchBalanceFromSettingInfo(ctx, token)
+	if ferr == nil {
+		return fallback, nil
+	}
+	return nil, err
+}
+
+// fetchBalanceV1 读 /points/v1/balance（含分项：每日/月度/奖励/充值）。
+func (s *Service) fetchBalanceV1(ctx context.Context, token string) (*Balance, error) {
 	url := pointsBase + "/balance"
 	status, data, err := s.doJSON(ctx, s.httpClientFor("balance"), http.MethodGet, url, nil, token,
 		map[string]string{"Accept": "application/json"}, 20*time.Second, maxCatalogBytes)
@@ -333,6 +353,42 @@ func (s *Service) fetchBalance(ctx context.Context, token string) (*Balance, err
 		}
 	}
 	return &bal, nil
+}
+
+// fetchBalanceFromSettingInfo 用 setting_info 的 available_points 组成余额
+// （只有总量，没有每日/月度分项）。
+func (s *Service) fetchBalanceFromSettingInfo(ctx context.Context, token string) (*Balance, error) {
+	status, data, err := s.doJSON(ctx, s.httpClientFor("balance"), http.MethodGet,
+		baseOrigin+settingInfoPath(""), nil, token,
+		desktopHeaders(), 20*time.Second, maxCatalogBytes)
+	if err != nil {
+		return nil, fmt.Errorf("查询积分（setting_info）失败: %w", err)
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("查询积分（setting_info）失败: HTTP %d", status)
+	}
+	var resp struct {
+		Code *int            `json:"code"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &resp); err != nil {
+		return nil, fmt.Errorf("解析 setting_info 失败: %w", err)
+	}
+	if resp.Code != nil && *resp.Code != 0 {
+		return nil, fmt.Errorf("查询积分（setting_info）失败: code=%d", *resp.Code)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(resp.Data, &payload); err != nil {
+		return nil, fmt.Errorf("解析 setting_info 数据失败: %w", err)
+	}
+	for _, key := range []string{"available_points", "points", "point_balance"} {
+		if raw, ok := payload[key]; ok {
+			if v := flexInt(raw); v != nil {
+				return &Balance{AvailablePoints: v}, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("setting_info 未返回可用积分")
 }
 
 // fetchCatalogProbe 只读地拉一次模型目录，返回解析出的模型条数（账号测试用）。

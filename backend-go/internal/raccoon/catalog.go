@@ -34,7 +34,10 @@ var staticModels = []ModelInfo{
 	{ID: "sn-glm-5-3", BillingMultiplier: f64(0.75), BillingEffectiveMultiplier: f64(0.75)},
 	{ID: "sn-kimi-k3", BillingMultiplier: f64(1), BillingEffectiveMultiplier: f64(1)},
 	{ID: "sn-glm-5-3-flash", BillingMultiplier: f64(0.2), BillingEffectiveMultiplier: f64(0.2)},
+	{ID: "sn-deepseek-v4-1-flash", BillingMultiplier: f64(0.25), BillingEffectiveMultiplier: f64(0.25)},
 	{ID: "sn-deepseek-v4-1-flash-1017", BillingMultiplier: f64(0.25), BillingEffectiveMultiplier: f64(0.25)},
+	// raccoon-chat-ml-5-5 是上游默认对话模型（官方插件始终把它加进目录）。
+	{ID: "raccoon-chat-ml-5-5", BillingMultiplier: f64(1), BillingEffectiveMultiplier: f64(1)},
 }
 
 // f64 返回 *float64，便于区分「上游明确给 0（免费）」与「上游未提供」。
@@ -183,9 +186,23 @@ type catalogModel struct {
 	BillingMultiplier          *float64 `json:"billing_multiplier"`
 	BillingEffectiveMultiplier *float64 `json:"billing_effective_multiplier"`
 	Params                     *struct {
-		ContextWindow *float64 `json:"context_window"`
-		MaxTokens     *float64 `json:"max_tokens"`
+		ContextWindow   *float64          `json:"context_window"`
+		MaxTokens       *float64          `json:"max_tokens"`
+		RaccoonThinking *upstreamThinking `json:"raccoon_thinking"`
 	} `json:"params"`
+}
+
+// upstreamThinking 是目录 params.raccoon_thinking 的原始结构（上游私有字段，
+// 2026-12 官方插件 0.1.26 实测形态）。
+type upstreamThinking struct {
+	Supported     bool   `json:"supported"`
+	CanDisable    bool   `json:"can_disable"`
+	DefaultLevel  string `json:"default_level"`
+	DisplayLevels []struct {
+		Value string `json:"value"`
+		Level string `json:"level"`
+		Label string `json:"label"`
+	} `json:"display_levels"`
 }
 
 // parseCatalog 把上游目录响应体解析成归一化后的模型列表。
@@ -232,6 +249,15 @@ func parseCatalog(data []byte) ([]ModelInfo, error) {
 	if len(out) == 0 {
 		return nil, fmt.Errorf("上游模型目录为空")
 	}
+	// 上游默认对话模型不在目录里也要暴露（官方插件同样兜底补一条），
+	// 否则客户端写死该模型名时会被本地白名单直接拒掉。
+	if !seen["raccoon-chat-ml-5-5"] {
+		out = append(out, ModelInfo{
+			ID:                         "raccoon-chat-ml-5-5",
+			BillingMultiplier:          f64(1),
+			BillingEffectiveMultiplier: f64(1),
+		})
+	}
 	return out, nil
 }
 
@@ -243,10 +269,15 @@ func normalizeCatalogEntry(e *catalogModel) (ModelInfo, bool) {
 	if name == "" {
 		return ModelInfo{}, false
 	}
-	// 只保留上游模型名与实时倍率：能力标签、描述、上下文档位等元数据不再使用。
-	return ModelInfo{
+	out := ModelInfo{
 		ID:                         name,
 		BillingMultiplier:          e.BillingMultiplier,
 		BillingEffectiveMultiplier: e.BillingEffectiveMultiplier,
-	}, true
+	}
+	// 思考档位来自目录 params.raccoon_thinking：上游不认 reasoning_effort，
+	// 只认私有字段 raccoon_thinking_level，可用档位随模型不同。
+	if e.Params != nil {
+		out.Thinking = parseThinkingConfig(e.Params.RaccoonThinking)
+	}
+	return out, true
 }
