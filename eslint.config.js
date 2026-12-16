@@ -192,6 +192,7 @@ module.exports = [
       'agent-rust/**',
       'mobile-android/**/build/**', // Android 构建产物
       'modules/_template/**', // 模板文件包含占位符语法
+      'sessions/**', // Browser Workbench 本地会话数据（已在 .gitignore 登记）
       'plugin/**', // 浏览器扩展使用特殊 API
       'src/pwa-public/vendor/**', // 第三方 vendor 归档（Draw.io 等）
       'src/js/modules/template.js', // 模板文件

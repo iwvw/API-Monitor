@@ -98,15 +98,18 @@ html {
   --app-tab-gutter-x: 12px;
   /* 网址导航公开页的玻璃拟态（浅色主题）
      卡片底色掺白，让深色文字在花色/深色背景图上也有稳定的底。
-     白量取「偏实」一侧：背景图花的时候，过于通透会让文字发糊。 */
+     白量取「偏实」一侧：不再使用 backdrop-filter 后，底色需要略高一些，
+     否则背景图细节会直接透上来，文字发糊。 */
   --public-glass-bg: rgb(255 255 255 / 0.24);
   --public-glass-border: rgb(71 85 105 / 0.22);
-  --public-glass-item-bg: rgb(255 255 255 / 0.42);
-  --public-glass-item-bg-hover: rgb(255 255 255 / 0.46);
-  --public-glass-item-bg-active: rgb(255 255 255 / 0.40);
-  /* 卡片的玻璃：模糊 + 提亮 + 加饱和。brightness(1.22) 让卡片在暗背景上
-     「亮起来」而不只是变白，是 3D 通透感的关键（单纯加白色会显灰）。 */
-  --public-glass-item-filter: blur(9px) saturate(150%) brightness(1.22);
+  --public-glass-item-bg: rgb(255 255 255 / 0.50);
+  --public-glass-item-bg-hover: rgb(255 255 255 / 0.55);
+  --public-glass-item-bg-active: rgb(255 255 255 / 0.48);
+  /* 注意：公开页的卡片/胶囊不再使用 backdrop-filter。
+     Chromium 在 backdrop-filter + 圆角裁剪 + transform/isolation 的组合下
+     会出现偶发的模糊残影（重绘时按图层矩形而不是圆角边框取样），
+     表现为组标题 hover 时书签上冒出一大块玻璃覆盖层。这里改用
+     「半透明底色 + 内外阴影」表现玻璃质感，彻底绕开该合成器缺陷。 */
   /* 投影与内阴影分层（值参照成熟实现，按本项目卡片尺寸微调）：
      外投影三层 = 贴地细影 + 主投影 + 中间过渡；
      内阴影四层 = 左上高光 + 右下暗部（双向配对，圆角处不产生硬边）。 */
@@ -145,11 +148,10 @@ html {
      掺一层白提亮卡片、给文字一个稳定的底，白字才读得清。 */
   --public-glass-bg: rgb(0 0 0 / 0.22);
   --public-glass-border: rgb(255 255 255 / 0.22);
-  --public-glass-item-bg: rgb(18 22 32 / 0.38);
-  --public-glass-item-bg-hover: rgb(20 25 35 / 0.41);
-  --public-glass-item-bg-active: rgb(16 20 29 / 0.39);
-  /* 深色玻璃：不压亮度（深色底再压就糊了），只拉饱和度让背景色透出来 */
-  --public-glass-item-filter: blur(9px) saturate(170%);
+  --public-glass-item-bg: rgb(18 22 32 / 0.46);
+  --public-glass-item-bg-hover: rgb(20 25 35 / 0.50);
+  --public-glass-item-bg-active: rgb(16 20 29 / 0.47);
+  /* 深色玻璃同样不使用 backdrop-filter，只靠黑色半透底 + 双向受光阴影 */
   /* 深色投影：近黑。深色底上黑影对比度低，因此单层透明度比亮色高不少 */
   --glass3d-shadow-0: rgba(0, 0, 0, .16);
   --glass3d-shadow-1: rgba(0, 0, 0, .68);
@@ -1669,9 +1671,10 @@ th > button[aria-label='Resize column'] > span {
 
 /* 网址导航公开页的表面（surface）体系。
    统一成一套语汇，避免页面上出现三种不同的「半透明块」：
-     .public-glass-blur  浮动控件（搜索框 / 菜单）—— 需要看得最清，模糊最强
+     .public-glass-blur  浮动菜单（右键菜单等）—— 需要看得最清，模糊最强
      .public-glass       区块容器（工具条等）      —— 中等，无模糊
-     .public-glass-item  列表条目                 —— 最轻，带毛玻璃模糊，hover 提亮
+     .public-glass-item  列表条目/搜索框          —— 半透明底色 + 内外阴影，不做模糊
+       （卡片频繁 hover/重绘，不用 backdrop-filter 以避开 Chromium 合成残影）
 
    关于 backdrop-filter 的属性顺序（踩过的坑）：
    构建期 lightningcss 会把 backdrop-filter 折叠为单一属性，保留「后写的那个」。
@@ -1696,42 +1699,31 @@ th > button[aria-label='Resize column'] > span {
 /* ============================================================================
    书签卡片：3D 玻璃
    ----------------------------------------------------------------------------
-   实现要点（这套结构来自一个成熟的手写实现，替换掉了此前基于伪元素分层的版本）：
+   实现要点：
 
-   1. **不用伪元素分层**。backdrop-filter、底色、所有阴影都放在卡片自身上，
-      配合 `isolation: isolate` 建立独立层叠上下文。
-      之前的版本把玻璃放到 ::before 上，结果连踩三个坑：
-        - absolute 伪元素在正常流文字之上，文字被整块盖住（要用 z-index: -1 救）；
-        - 负层级跳过圆角的子像素抗锯齿，边缘出现白色锯齿；
-        - 负层级元素不参与 transform 合成，hover 位移没有动画。
-      全部收回元素自身后，这些问题一次消失，结构也简单得多。
+   1. **不使用 backdrop-filter**。Chromium 在「backdrop-filter + 圆角裁剪 +
+      transform/isolation」组合下会出现偶发残影：重绘时按图层矩形而不是圆角
+      边框取样，表现为组标题 hover 时书签上冒出一大块模糊玻璃层。公开页的
+      卡片频繁 hover/重绘，因此改用「半透明底色 + 内外阴影」表现玻璃质感，
+      彻底绕开该合成器缺陷。也不再用 `isolation` / 常驻 `transform` 提升图层。
 
    2. **内外阴影都分「左上高光 + 右下暗部」两组配对**。
       边缘的立体感来自明暗对照：只有高光没有暗部，边缘会显得「贴了一条亮线」；
       配对之后，圆角弧线上的明暗过渡自然是连续的。
-      这也是之前白边的根因 —— 当时只做了单向高光。
 
    3. **深色模式用双向受光**：左上主光 + 右上反射光 + 右下暗部。
       玻璃在暗环境下除了主光源，边缘还会有环境反射光，少了这一层会显得单薄。
 
-   4. **transition 用 cubic-bezier(.22,.61,.36,1)**：比 ease 收尾更柔和，
-      且 active 用更短的时长（.08s）模拟「按下」的即时感。
-
-   属性顺序：-webkit-backdrop-filter 在前、标准属性在后
-   （构建期 lightningcss 会折叠，顺序反了标准属性会失效）。
+   4. **hover / active 不再做位移**，只同步变化底色与阴影：位移需要
+      transform 动画，正是上面合成器残影的触发条件之一。阴影拉远 + 底色提亮
+      已足够表达「浮起」，按下则用更短的 transition 和内阴影反转表达「压凹」。
    ============================================================================ */
 
 .public-glass-item {
   position: relative;
   z-index: 4;
-  /* isolate：建立独立层叠上下文，让内部的 z-index 不影响外部，
-     同时保证 backdrop-filter 只对卡片背后的内容取样。 */
-  isolation: isolate;
-  transform: translateY(0);
   /* 不加 border-radius: inherit —— 那会继承网格容器的圆角（通常为 0），
      反而覆盖掉 JSX 上的 rounded-xl。卡片圆角由 Tailwind 类负责。 */
-  -webkit-backdrop-filter: var(--public-glass-item-filter);
-  backdrop-filter: var(--public-glass-item-filter);
   background-color: var(--public-glass-item-bg);
   /* 外投影三层（贴地细影 + 主投影 + 中间过渡）+ 内阴影
      （左上高光、右下暗部，双向配对）。
@@ -1748,15 +1740,12 @@ th > button[aria-label='Resize column'] > span {
     inset -1px -1px 3px var(--glass3d-inset-lo-0),
     inset -1px -1px 1px var(--glass3d-inset-lo-1);
   transition:
-    transform .18s cubic-bezier(.22, .61, .36, 1),
     box-shadow .18s cubic-bezier(.22, .61, .36, 1),
     background-color .18s ease;
 }
 
-/* hover：微浮 + 阴影小幅拉远 + 底色略提亮。
-   三者同步才有「离开桌面」的观感，只改位移会显得卡片在滑动。 */
+/* hover：阴影小幅拉远 + 底色略提亮。不做位移，避免触发 backdrop 残影。 */
 .public-glass-item:hover {
-  transform: translateY(-1px);
   background-color: var(--public-glass-item-bg-hover);
   box-shadow:
     0 1px 1px var(--glass3d-shadow-0),
@@ -1768,16 +1757,9 @@ th > button[aria-label='Resize column'] > span {
     inset -1px -1px 1px var(--glass3d-inset-lo-1);
 }
 
-/* 按下：既要「沉下去」，又要内阴影反向（高光转暗部）做出被压凹的观感。
-   ----------------------------------------------------------------------------
-   位移为什么是 +0.5px 而不是 0：
-     transition 只在起止值之间做一次插值。hover 是 -1px，若 active 写 0，
-     过渡全程都是「往上走」，视觉上只是归位、没有下压感。
-     目标值设成略低于原位（+0.5px）后，插值会经过 0 继续下沉，
-     才读得出「先归位再压下去」。
+/* 按下：内阴影反向（高光转暗部）做出被压凹的观感。
    transition-duration 缩短到 .08s：按下要即时响应，不能有拖尾。 */
 .public-glass-item:active {
-  transform: translateY(0.5px);
   background-color: var(--public-glass-item-bg-active);
   transition-duration: .08s;
   box-shadow:
@@ -1795,10 +1777,10 @@ th > button[aria-label='Resize column'] > span {
   outline-offset: 2px;
 }
 
-/* 深色主题的玻璃参数（模糊/底色/阴影材质）全部由 :root[data-mode='dark']
+/* 深色主题的玻璃参数（底色/阴影材质）全部由 :root[data-mode='dark']
    里的变量承载，规则本体只写一次（见上方 .public-glass-item）。
-   不要在这里重复写 backdrop-filter 或 background ——
-   本选择器优先级更高，会把 hover 的底色变化整个盖掉。 */
+   不要在这里重复写 background —— 本选择器优先级更高，会把 hover 的
+   底色变化整个盖掉。 */
 
 /* 背景图模式下，压在图上的文字加一层柔和阴影，保证在浅色/花色背景上也立得住。
    只作用于公开页顶部区域（hero 与工具条），不影响卡片内文字。 */
@@ -1890,27 +1872,16 @@ th > button[aria-label='Resize column'] > span {
   .public-glass-item {
     transition: none;
   }
-  /* 关闭位移：对运动敏感的访客不应看到上浮/下沉动画。
-     阴影与底色的静态变化保留，悬停与按下的反馈依然存在。 */
-  .public-glass-item:hover,
-  .public-glass-item:active {
-    transform: none;
-  }
 }
 
 /* 静态玻璃：用于小组件（分组名胶囊、数量胶囊等）。
    它们同样需要玻璃材质，但**不是可点击目标** ——
-   悬停时上浮/提亮会造成「这里能点」的误导，因此关掉交互态，
-   只保留静态材质（模糊 + 底色 + 内外阴影）。
-   同时把模糊调小：这些元素只有 24~28px 高，blur(9px) 会把内部
-   图标与文字一起糊掉。 */
-.public-glass-item.public-glass-static {
-  transform: none;
-}
-
+   悬停时提亮会造成「这里能点」的误导，因此关掉交互态的底色/阴影变化，
+   只保留静态材质（底色 + 内外阴影）。
+   注意：这里不再使用 backdrop-filter。小型胶囊上模糊收益很小，
+   却会把每个分组标题行也带进 backdrop 图层，是残影的潜在来源。 */
 .public-glass-item.public-glass-static:hover,
 .public-glass-item.public-glass-static:active {
-  transform: none;
   background-color: var(--public-glass-item-bg);
   box-shadow:
     0 1px 1px var(--glass3d-shadow-0),
@@ -1920,11 +1891,6 @@ th > button[aria-label='Resize column'] > span {
     inset 2px 2px 9px var(--glass3d-inset-hi-1),
     inset -1px -1px 3px var(--glass3d-inset-lo-0),
     inset -1px -1px 1px var(--glass3d-inset-lo-1);
-}
-
-.public-glass-item.public-glass-static {
-  -webkit-backdrop-filter: blur(4px) saturate(150%);
-  backdrop-filter: blur(4px) saturate(150%);
 }
 
 /* 分组外框：用户不需要容器描边与底色，分组只靠标题行区分，
