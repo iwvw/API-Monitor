@@ -12,7 +12,7 @@ Autocomplete — free-form text input with an optional filtered suggestion list.
 
 **Import:** `import { Autocomplete } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Input
 
 **Props:**
 
@@ -49,11 +49,6 @@ This is a compound component. Use these sub-components:
 
 InputGroup sub-component
 
-Props:
-- `className`: string
-- `size`: KumoAutocompleteSize
-- `placeholder`: string
-
 #### Autocomplete.Content
 
 Content sub-component
@@ -65,6 +60,13 @@ Props:
 - `alignOffset`: AutocompleteBase.Positioner.Props["alignOffset"]
 - `side`: AutocompleteBase.Positioner.Props["side"]
 - `sideOffset`: AutocompleteBase.Positioner.Props["sideOffset"]
+- `anchor`: AutocompleteBase.Positioner.Props["anchor"]
+- `positionMethod`: AutocompleteBase.Positioner.Props["positionMethod"]
+- `collisionAvoidance`: AutocompleteBase.Positioner.Props["collisionAvoidance"]
+- `collisionBoundary`: AutocompleteBase.Positioner.Props["collisionBoundary"]
+- `collisionPadding`: AutocompleteBase.Positioner.Props["collisionPadding"]
+- `sticky`: AutocompleteBase.Positioner.Props["sticky"]
+- `disableAnchorTracking`: AutocompleteBase.Positioner.Props["disableAnchorTracking"]
 
 #### Autocomplete.Item
 
@@ -1053,6 +1055,55 @@ Joins a small set of tightly-coupled buttons into a single control — most comm
     </div>
 ```
 
+```tsx
+<div className="flex flex-wrap items-center gap-4">
+      {variants.map((variant) => (
+        <ButtonGroup key={variant} aria-label="Deploy">
+          <Button variant={variant} disabled>
+            Deploy
+          </Button>
+          <DropdownMenu>
+            <DropdownMenu.Trigger
+              render={
+                <Button
+                  variant={variant}
+                  shape="square"
+                  aria-label="More deploy options"
+                  disabled
+                >
+                  <CaretDownIcon />
+                </Button>
+              }
+            />
+            <DropdownMenu.Content>
+              <DropdownMenu.Item>Deploy to staging</DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu>
+        </ButtonGroup>
+      ))}
+      <ButtonGroup aria-label="Deploy">
+        <Button variant="primary">Deploy</Button>
+        <DropdownMenu>
+          <DropdownMenu.Trigger
+            render={
+              <Button
+                variant="primary"
+                shape="square"
+                aria-label="More deploy options"
+                disabled
+              >
+                <CaretDownIcon />
+              </Button>
+            }
+          />
+          <DropdownMenu.Content>
+            <DropdownMenu.Item>Deploy to staging</DropdownMenu.Item>
+          </DropdownMenu.Content>
+        </DropdownMenu>
+      </ButtonGroup>
+    </div>
+```
+
 
 ---
 
@@ -1534,9 +1585,19 @@ Checkbox component
 - `name`: string
   Name for form submission
 - `required`: boolean
-  Whether the field is required
+  Whether the checkbox must be checked before the form submits. When explicitly `false`, shows "(optional)" text after the label.
 - `className`: string
   Additional class name
+- `id`: string
+  The id of the input element.
+- `inputRef`: React.Ref<HTMLInputElement>
+  A ref to access the hidden `<input>` element.
+- `readOnly`: boolean
+  Whether the user should be unable to tick or untick the checkbox.
+- `uncheckedValue`: string
+  The value submitted with the form when the checkbox is unchecked. By default, unchecked checkboxes do not submit any value, matching native checkbox behavior.
+- `value`: string
+  The checkbox's value. Identifies it within a [Checkbox Group](https://base-ui.com/react/components/checkbox-group), falling back to `name` when omitted. When submitting a form, a checked box submits `value`; with no `value`, it submits the native "on".
 
 **Colors (kumo tokens used):**
 
@@ -1913,263 +1974,14 @@ Cloudflare logo component.
 
 **Import:** `import { CloudflareLogo } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Display
 
 **Props:**
 
-- `children`: ReactNode
-- `className`: string
-- `height`: number | string
-- `id`: string
-- `lang`: string
-- `media`: string
-- `method`: string
-- `name`: string
-- `target`: string
-- `type`: string
-- `width`: number | string
-- `accentHeight`: number | string
-- `accumulate`: enum
-- `additive`: enum
-- `alignmentBaseline`: enum
-- `allowReorder`: enum
-- `alphabetic`: number | string
-- `amplitude`: number | string
-- `arabicForm`: enum
-- `ascent`: number | string
-- `attributeName`: string
-- `attributeType`: string
-- `autoReverse`: Booleanish
-- `azimuth`: number | string
-- `baseFrequency`: number | string
-- `baselineShift`: number | string
-- `baseProfile`: number | string
-- `bbox`: number | string
-- `begin`: number | string
-- `bias`: number | string
-- `by`: number | string
-- `calcMode`: number | string
-- `capHeight`: number | string
-- `clip`: number | string
-- `clipPath`: string
-- `clipPathUnits`: number | string
-- `clipRule`: number | string
-- `colorInterpolation`: number | string
-- `colorInterpolationFilters`: enum
-- `colorProfile`: number | string
-- `colorRendering`: number | string
-- `contentScriptType`: number | string
-- `contentStyleType`: number | string
-- `cursor`: number | string
-- `cx`: number | string
-- `cy`: number | string
-- `d`: string
-- `decelerate`: number | string
-- `descent`: number | string
-- `diffuseConstant`: number | string
-- `direction`: number | string
-- `display`: number | string
-- `divisor`: number | string
-- `dominantBaseline`: enum
-- `dur`: number | string
-- `dx`: number | string
-- `dy`: number | string
-- `edgeMode`: number | string
-- `elevation`: number | string
-- `enableBackground`: number | string
-- `end`: number | string
-- `exponent`: number | string
-- `externalResourcesRequired`: Booleanish
-- `fill`: string
-- `fillOpacity`: number | string
-- `fillRule`: enum
-- `filter`: string
-- `filterRes`: number | string
-- `filterUnits`: number | string
-- `floodColor`: number | string
-- `floodOpacity`: number | string
-- `focusable`: Booleanish | string
-- `fontFamily`: string
-- `fontSize`: number | string
-- `fontSizeAdjust`: number | string
-- `fontStretch`: number | string
-- `fontStyle`: number | string
-- `fontVariant`: number | string
-- `fontWeight`: number | string
-- `format`: number | string
-- `fr`: number | string
-- `from`: number | string
-- `fx`: number | string
-- `fy`: number | string
-- `g1`: number | string
-- `g2`: number | string
-- `glyphName`: number | string
-- `glyphOrientationHorizontal`: number | string
-- `glyphOrientationVertical`: number | string
-- `glyphRef`: number | string
-- `gradientTransform`: string
-- `gradientUnits`: string
-- `hanging`: number | string
-- `horizAdvX`: number | string
-- `horizOriginX`: number | string
-- `href`: string
-- `ideographic`: number | string
-- `imageRendering`: number | string
-- `in2`: number | string
-- `in`: string
-- `intercept`: number | string
-- `k1`: number | string
-- `k2`: number | string
-- `k3`: number | string
-- `k4`: number | string
-- `k`: number | string
-- `kernelMatrix`: number | string
-- `kernelUnitLength`: number | string
-- `kerning`: number | string
-- `keyPoints`: number | string
-- `keySplines`: number | string
-- `keyTimes`: number | string
-- `lengthAdjust`: number | string
-- `letterSpacing`: number | string
-- `lightingColor`: number | string
-- `limitingConeAngle`: number | string
-- `local`: number | string
-- `markerEnd`: string
-- `markerHeight`: number | string
-- `markerMid`: string
-- `markerStart`: string
-- `markerUnits`: number | string
-- `markerWidth`: number | string
-- `mask`: string
-- `maskContentUnits`: number | string
-- `maskUnits`: number | string
-- `mathematical`: number | string
-- `mode`: number | string
-- `numOctaves`: number | string
-- `offset`: number | string
-- `opacity`: number | string
-- `operator`: number | string
-- `order`: number | string
-- `orient`: number | string
-- `orientation`: number | string
-- `origin`: number | string
-- `overflow`: number | string
-- `overlinePosition`: number | string
-- `overlineThickness`: number | string
-- `paintOrder`: number | string
-- `panose1`: number | string
-- `path`: string
-- `pathLength`: number | string
-- `patternContentUnits`: string
-- `patternTransform`: number | string
-- `patternUnits`: string
-- `pointerEvents`: number | string
-- `points`: string
-- `pointsAtX`: number | string
-- `pointsAtY`: number | string
-- `pointsAtZ`: number | string
-- `preserveAlpha`: Booleanish
-- `preserveAspectRatio`: string
-- `primitiveUnits`: number | string
-- `r`: number | string
-- `radius`: number | string
-- `refX`: number | string
-- `refY`: number | string
-- `renderingIntent`: number | string
-- `repeatCount`: number | string
-- `repeatDur`: number | string
-- `requiredExtensions`: number | string
-- `requiredFeatures`: number | string
-- `restart`: number | string
-- `result`: string
-- `rotate`: number | string
-- `rx`: number | string
-- `ry`: number | string
-- `scale`: number | string
-- `seed`: number | string
-- `shapeRendering`: number | string
-- `slope`: number | string
-- `spacing`: number | string
-- `specularConstant`: number | string
-- `specularExponent`: number | string
-- `speed`: number | string
-- `spreadMethod`: string
-- `startOffset`: number | string
-- `stdDeviation`: number | string
-- `stemh`: number | string
-- `stemv`: number | string
-- `stitchTiles`: number | string
-- `stopColor`: string
-- `stopOpacity`: number | string
-- `strikethroughPosition`: number | string
-- `strikethroughThickness`: number | string
-- `string`: number | string
-- `stroke`: string
-- `strokeDasharray`: string | number
-- `strokeDashoffset`: string | number
-- `strokeLinecap`: enum
-- `strokeLinejoin`: enum
-- `strokeMiterlimit`: number | string
-- `strokeOpacity`: number | string
-- `strokeWidth`: number | string
-- `surfaceScale`: number | string
-- `systemLanguage`: number | string
-- `tableValues`: number | string
-- `targetX`: number | string
-- `targetY`: number | string
-- `textAnchor`: enum
-- `textDecoration`: number | string
-- `textLength`: number | string
-- `textRendering`: number | string
-- `to`: number | string
-- `transform`: string
-- `u1`: number | string
-- `u2`: number | string
-- `underlinePosition`: number | string
-- `underlineThickness`: number | string
-- `unicode`: number | string
-- `unicodeBidi`: number | string
-- `unicodeRange`: number | string
-- `unitsPerEm`: number | string
-- `vAlphabetic`: number | string
-- `values`: string
-- `vectorEffect`: number | string
-- `version`: string
-- `vertAdvY`: number | string
-- `vertOriginX`: number | string
-- `vertOriginY`: number | string
-- `vHanging`: number | string
-- `vIdeographic`: number | string
-- `viewBox`: string
-- `viewTarget`: number | string
-- `visibility`: number | string
-- `vMathematical`: number | string
-- `widths`: number | string
-- `wordSpacing`: number | string
-- `writingMode`: number | string
-- `x1`: number | string
-- `x2`: number | string
-- `x`: number | string
-- `xChannelSelector`: string
-- `xHeight`: number | string
-- `xlinkActuate`: string
-- `xlinkArcrole`: string
-- `xlinkHref`: string
-- `xlinkRole`: string
-- `xlinkShow`: string
-- `xlinkTitle`: string
-- `xlinkType`: string
-- `xmlBase`: string
-- `xmlLang`: string
-- `xmlns`: string
-- `xmlnsXlink`: string
-- `xmlSpace`: string
-- `y1`: number | string
-- `y2`: number | string
-- `y`: number | string
-- `yChannelSelector`: string
-- `z`: number | string
-- `zoomAndPan`: string
+- `color`: enum [default: color]
+  - `"color"`: Brand colors (orange/yellow gradient cloud, dark gray text)
+  - `"black"`: Solid black logo
+  - `"white"`: Solid white logo (for dark backgrounds)
 - `variant`: enum [default: full]
   - `"glyph"`: Cloud glyph only (logomark)
   - `"full"`: Full logo with cloud glyph and wordmark stacked
@@ -2317,7 +2129,7 @@ Cloudflare logo component.
 
 ### Code
 
-Code component
+Deprecated: use `CodeHighlighted` from `@cloudflare/kumo/code` instead of `Code`, `Code.Block`, or `CodeBlock`.
 
 **Type:** component
 
@@ -2609,6 +2421,8 @@ Props:
 - `collisionPadding`: ComboboxBase.Positioner.Props["collisionPadding"]
 - `sticky`: ComboboxBase.Positioner.Props["sticky"]
 - `disableAnchorTracking`: ComboboxBase.Positioner.Props["disableAnchorTracking"]
+- `initialFocus`: ComboboxBase.Popup.Props["initialFocus"]
+- `finalFocus`: ComboboxBase.Popup.Props["finalFocus"]
 - `container`: PortalContainer
 
 #### Combobox.TriggerValue
@@ -3059,10 +2873,12 @@ CommandPalette — accessible command palette / spotlight search overlay.
 
 - `open`: boolean (required)
   Whether the dialog is open
-- `children`: ReactNode
+- `children`: React.ReactNode (required)
   Child content - typically one or more Panel components
 - `container`: PortalContainer
   Container element for the portal. Use this to render the command palette inside a Shadow DOM or custom container. Overrides `KumoPortalProvider` context.
+- `finalFocus`: DialogBase.Popup.Props["finalFocus"]
+  Element to focus when the dialog closes. Defaults to the element that had focus before it opened.
 
 **Colors (kumo tokens used):**
 
@@ -3358,7 +3174,7 @@ DatePicker — a date selection calendar.
 
 **Import:** `import { DatePicker } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Input
 
 **Props:**
 
@@ -3626,17 +3442,18 @@ Dialog component
 
 **Props:**
 
-- `className`: string
-  Additional CSS classes merged via `cn()`.
-- `children`: ReactNode
-  Dialog content (typically Title, Description, Close, and action buttons).
-- `container`: PortalContainer
-  Container element for the portal. Use this to render the dialog inside a Shadow DOM or custom container. Overrides `KumoPortalProvider` context.
 - `size`: enum [default: base]
   - `"base"`: Default dialog width (384px)
   - `"sm"`: Small dialog for simple confirmations (288px)
   - `"lg"`: Large dialog for complex content (512px)
   - `"xl"`: Extra large dialog for detailed views (768px)
+- `role`: enum [default: dialog]
+  - `"dialog"`: Standard dialog for general-purpose modals
+  - `"alertdialog"`: Alert dialog for confirmation flows requiring explicit user acknowledgment
+- `className`: string
+  Additional CSS classes
+- `children`: ReactNode
+  Child elements
 
 **Colors (kumo tokens used):**
 
@@ -4578,6 +4395,19 @@ Form field wrapper that provides a label, optional description, and error displa
 **Colors (kumo tokens used):**
 
 `text-kumo-danger`, `text-kumo-default`, `text-kumo-subtle`
+
+**Examples:**
+
+```tsx
+<Field
+      label="Email notifications"
+      description="Get an email when someone joins your team."
+      controlFirst
+    >
+      <Switch name="emailNotifications" />
+    </Field>
+```
+
 
 ---
 
@@ -5579,7 +5409,7 @@ Label component for form fields.
 
 **Import:** `import { Label } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Input
 
 **Props:**
 
@@ -5831,6 +5661,8 @@ Props:
 - `size`: KumoLayerDialogSize - Desktop-only width. Mobile dialogs always remain full-width.
 - `verticalAlign`: KumoLayerDialogVerticalAlign - Desktop-only positioning. Mobile dialogs always remain bottom sheets.
 - `closeLabel`: string - Accessible name of the automatic X button. Overrides the `close` translation from KumoLocaleProvider.
+- `initialFocus`: PopupProps["initialFocus"] - Element to focus when the dialog opens. Defaults to the popup itself, so a mobile sheet does not open the on-screen keyboard. Pass a ref to focus a field instead. Accepts the same values as Base UI's `Drawer.Popup`.
+- `finalFocus`: PopupProps["finalFocus"] - Element to focus when the dialog closes. Defaults to the trigger, or the element that had focus before the dialog opened. Accepts the same values as Base UI's `Drawer.Popup`.
 
 #### LayerDialog.Title
 
@@ -6093,6 +5925,44 @@ Props:
           </LayerDialog.Actions>
         </LayerDialog.Content>
       </LayerDialog.Alert>
+
+      <LayerDialog.Root>
+        <LayerDialog.Trigger
+          render={(props) => (
+            <Button {...props} variant="secondary">
+              Publish locked deployment
+            </Button>
+          )}
+        />
+        <LayerDialog.Content>
+          <LayerDialog.Title>Publish deployment</LayerDialog.Title>
+          <LayerDialog.Description>
+            This deployment is locked while a review is in progress.
+          </LayerDialog.Description>
+          <LayerDialog.Body>
+            <Text variant="secondary">
+              When the action and every menu item are disabled, the menu trigger
+              is disabled too, so the whole split button reads as unavailable.
+            </Text>
+          </LayerDialog.Body>
+          <LayerDialog.Actions>
+            <LayerDialog.Action
+              disabled
+              menu={[
+                <DropdownMenu.Item key="draft" disabled>
+                  Save as draft
+                </DropdownMenu.Item>,
+                <DropdownMenu.Item key="schedule" disabled>
+                  Schedule publish
+                </DropdownMenu.Item>,
+              ]}
+              menuLabel="Publish options"
+            >
+              Publish now
+            </LayerDialog.Action>
+          </LayerDialog.Actions>
+        </LayerDialog.Content>
+      </LayerDialog.Root>
     </div>
 ```
 
@@ -6382,7 +6252,7 @@ Link component
 
 **Import:** `import { Link } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Navigation
 
 **Props:**
 
@@ -7306,6 +7176,12 @@ Radio — radio button group for single-select choices.
   Position of radio control relative to label: "start" puts radio before label, "end" puts label before radio. Defaults to "start" for default appearance and "end" for card appearance.
 - `name`: string
   Form submission name for the radio group
+- `required`: boolean
+  Whether the user must choose a value before submitting the form.
+- `readOnly`: boolean
+  Whether the user can see but not change the selected value.
+- `inputRef`: BaseRadioGroupNamespace.Props["inputRef"]
+  Ref to the hidden input that holds the selected value.
 - `className`: string
   Additional CSS classes
 - `defaultValue`: T
@@ -7340,6 +7216,9 @@ Props:
 - `disabled`: boolean - Whether all radios in the group are disabled
 - `controlPosition`: RadioControlPosition - Position of radio control relative to label: "start" puts radio before label, "end" puts label before radio. Defaults to "start" for default appearance and "end" for card appearance.
 - `name`: string - Form submission name for the radio group
+- `required`: boolean - Whether the user must choose a value before submitting the form.
+- `readOnly`: boolean - Whether the user can see but not change the selected value.
+- `inputRef`: BaseRadioGroupNamespace.Props["inputRef"] - Ref to the hidden input that holds the selected value.
 - `className`: string - Additional CSS classes
 - `defaultValue`: T - The uncontrolled initial value of the selected radio item.
 - `onValueChange`: (value: T, eventDetails: RadioGroupChangeEventDetails) => void - Callback fired when the selected value changes. The second argument carries native event details about the interaction.
@@ -8398,7 +8277,7 @@ Password/secret input that masks its value by default and reveals on click. Incl
 
 **Import:** `import { SensitiveInput } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Input
 
 **Props:**
 
@@ -8524,7 +8403,7 @@ Sidebar — responsive navigation panel with expand/collapse support.
 
 **Import:** `import { Sidebar } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Navigation
 
 **Props:**
 
@@ -9718,7 +9597,7 @@ Switch component
 - `labelTooltip`: ReactNode
   Tooltip content to display next to the label via an info icon
 - `required`: boolean
-  Whether the switch is required. When explicitly false, shows "(optional)" text after the label.
+  Whether the switch must be on before the form submits. When explicitly false, shows "(optional)" text after the label.
 - `controlFirst`: boolean
   When true (default), switch appears before label. When false, label appears before switch.
 - `size`: enum [default: base]
@@ -9728,9 +9607,17 @@ Switch component
 - `checked`: boolean
 - `disabled`: boolean
 - `transitioning`: boolean
+- `inputRef`: React.Ref<HTMLInputElement>
+  A ref to access the hidden `<input>` element.
 - `name`: string
+  Identifies the field when a form is submitted.
+- `readOnly`: boolean
+  Whether the user should be unable to activate or deactivate the switch.
+- `uncheckedValue`: string
+  The value submitted with the form when the switch is off. By default, unchecked switches do not submit any value, matching native checkbox behavior.
+- `value`: string
+  The value submitted with the form when the switch is on. By default, switch submits the "on" value, matching native checkbox behavior.
 - `type`: enum
-- `value`: string | string[] | number
 - `className`: string
 - `id`: string
 - `lang`: string
@@ -9893,7 +9780,7 @@ Table — semantic HTML table with styled rows, cells, and selection support.
 
 **Import:** `import { Table } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Display
 
 **Props:**
 
@@ -10340,7 +10227,7 @@ TableOfContents — presentational compound component for section navigation.
 
 **Import:** `import { TableOfContents } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Navigation
 
 **Props:**
 
@@ -10588,8 +10475,8 @@ Tab navigation component with segmented or underline style. Built on Base UI Tab
 - `"underline"` — Underline indicator below tab text
 - `size`: enum [default: base]
   Tab size.
-- `"base"` — Default size (h-9, text-base)
-- `"sm"` — Compact size (h-6.5, text-xs) — matches Input size="sm"
+- `"base"` — Default size (h-8 segmented, h-7.5 underline, text-base)
+- `"sm"` — Compact size (h-5.5 segmented, h-6.5 underline, text-xs)
 - `onValueChange`: (value: string) => void
   Callback when active tab changes
 
@@ -10764,7 +10651,7 @@ TagInput component
 
 **Import:** `import { TagInput } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Input
 
 **Props:**
 
@@ -11537,7 +11424,7 @@ Toasty — toast notification provider and viewport.
 
 **Colors (kumo tokens used):**
 
-`bg-kumo-base`, `bg-kumo-control`, `bg-kumo-danger-tint`, `bg-kumo-info-tint`, `bg-kumo-success-tint`, `bg-kumo-warning-tint`, `border-kumo-fill`, `ring-kumo-danger`, `ring-kumo-hairline`, `ring-kumo-info`, `ring-kumo-line`, `ring-kumo-success`, `ring-kumo-warning`, `text-kumo-danger`, `text-kumo-default`, `text-kumo-info`, `text-kumo-subtle`, `text-kumo-success`, `text-kumo-warning`
+`bg-kumo-base`, `bg-kumo-control`, `bg-kumo-danger`, `bg-kumo-danger-tint`, `bg-kumo-info`, `bg-kumo-info-tint`, `bg-kumo-success`, `bg-kumo-success-tint`, `bg-kumo-warning`, `bg-kumo-warning-tint`, `border-kumo-fill`, `fill-kumo-danger`, `fill-kumo-info`, `fill-kumo-success`, `fill-kumo-warning`, `ring-kumo-danger`, `ring-kumo-hairline`, `ring-kumo-info`, `ring-kumo-line`, `ring-kumo-success`, `ring-kumo-warning`, `text-kumo-danger`, `text-kumo-default`, `text-kumo-info`, `text-kumo-subtle`, `text-kumo-success`, `text-kumo-warning`
 
 **Styling:**
 
@@ -11561,7 +11448,7 @@ Toolbar component
 
 **Import:** `import { Toolbar } from "@cloudflare/kumo";`
 
-**Category:** Other
+**Category:** Action
 
 **Props:**
 
@@ -11923,12 +11810,12 @@ Multi-line textarea input with Input variants and InputArea-specific dimensions
 ## Quick Reference
 
 **Components by Category:**
-- **Other:** Autocomplete, CloudflareLogo, DatePicker, Label, Link, SensitiveInput, Sidebar, Table, TableOfContents, TagInput, Toolbar, DeleteResource
-- **Display:** Badge, Breadcrumbs, Code, Collapsible, Empty, LayerCard, Meter, Text
+- **Input:** Autocomplete, Checkbox, Combobox, DatePicker, DateRangePicker, Field, Input, InputGroup, Label, Radio, Select, SensitiveInput, Slider, Switch, TagInput
+- **Display:** Badge, Breadcrumbs, CloudflareLogo, Code, Collapsible, Empty, LayerCard, Meter, Table, Text
 - **Feedback:** Banner, Loader, Toasty
 - **Data Visualization:** BubbleMap, Chart, ChoroplethMap, GlobeMap, SankeyChart, TimeseriesChart
-- **Action:** Button, ButtonGroup, ClipboardText, InlineCopyText
-- **Input:** Checkbox, Combobox, DateRangePicker, Field, Input, InputGroup, Radio, Select, Slider, Switch
-- **Navigation:** CommandPalette, MenuBar, Pagination, Tabs
+- **Action:** Button, ButtonGroup, ClipboardText, InlineCopyText, Toolbar
+- **Navigation:** CommandPalette, Link, MenuBar, Pagination, Sidebar, TableOfContents, Tabs
 - **Overlay:** Dialog, DropdownMenu, LayerDialog, Popover, Tooltip
 - **Layout:** Grid, Surface, PageHeader, ResourceListPage
+- **Other:** DeleteResource
