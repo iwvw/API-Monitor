@@ -748,23 +748,22 @@ export default function ServerModals(props) {
                       </div>
                     </div>
                   )}
+
+                  {/* 按钮与输入框同列，由外层 gap-4 提供间距；原先放在 Body 顶层会与输入框贴合 */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      loading={serverModalSaving}
+                      onClick={generateQuickInstallCommand}
+                    >
+                      生成 Agent 安装命令
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>
-
-            {serverModalMode === 'add' && serverAddMode === 'agent' && (
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="secondary"
-                  loading={serverModalSaving}
-                  onClick={generateQuickInstallCommand}
-                >
-                  生成 Agent 安装命令
-                </Button>
-              </div>
-            )}
           </LayerDialog.Body>
           <LayerDialog.Actions dismissLabel="取消">
             <LayerDialog.Action type="button" loading={serverModalSaving} onClick={saveServer}>
