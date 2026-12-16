@@ -35,7 +35,6 @@ import {
 } from './serverHelpers.js';
 import { isWindowsAgentInstallOs, normalizeAgentInstallOs, getAgentInstallExecutionHint } from '../../modules/agentInstall.js';
 import { getFlagCountry } from './utils.js';
-import { TOOL_TABS_PROPS } from '../../modules/kumoTabs.js';
 
 // UpgradeHostLogCard 渲染单台主机的升级日志卡片:内容随快照推进自动滚动到底部,
 // 让每台主机各有一条独立的滚动日志流,避免多主机日志在同一面板里交错。
@@ -185,7 +184,10 @@ export default function ServerModals(props) {
             <div ref={serverModalPortalRef} className="flex flex-col gap-3 text-xs">
               {serverModalMode === 'add' && (
                 <Tabs
-                  {...TOOL_TABS_PROPS}
+                  variant="underline"
+                  size="sm"
+                  className="w-full max-w-full"
+                  listClassName="w-full max-w-full"
                   value={serverAddMode}
                   onValueChange={value => {
                     setServerAddMode(value);
