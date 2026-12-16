@@ -74,7 +74,7 @@ export default function NodesPanel({
             onValueChange={(value) => onProtocolFilterChange(String(value))}
             tabs={protocolItems}
             className="min-w-max shrink-0"
-            listClassName="max-w-full overflow-x-auto whitespace-nowrap scrollbar-thin"
+            listClassName="max-w-full whitespace-nowrap"
           />
           {tagItems.length > 1 && (
             <Select alignItemWithTrigger

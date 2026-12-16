@@ -359,7 +359,7 @@ export default function QuickCommandBar({
             onValueChange={setCategory}
             tabs={categoryTabs}
             className="min-w-0 overflow-hidden"
-            listClassName="w-full min-w-0 overflow-x-auto scrollbar-thin"
+            listClassName="w-full min-w-0"
           />
 
           <Input size="sm" aria-label="搜索命令片段" value={query} onChange={event => setQuery(event.target.value)} onBlur={loadSnippets} placeholder="搜索标题、命令、说明" className="w-full" />
