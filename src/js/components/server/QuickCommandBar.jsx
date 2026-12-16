@@ -358,7 +358,7 @@ export default function QuickCommandBar({
             value={category}
             onValueChange={setCategory}
             tabs={categoryTabs}
-            className="min-w-0 overflow-hidden"
+            className="min-w-0"
             listClassName="w-full min-w-0"
           />
 

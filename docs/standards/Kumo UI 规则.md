@@ -1,8 +1,8 @@
 # Kumo-only UI 规则
 
-最后更新：2026-09-10
+最后更新：2026-12-16
 
-本文档是 API Monitor 前端 UI 的硬约束。当前项目以 `@cloudflare/kumo` 2.17.0 为唯一设计系统基线。
+本文档是 API Monitor 前端 UI 的硬约束。当前项目以 `@cloudflare/kumo` 2.21.0 为唯一设计系统基线。
 
 ## 总规则
 
@@ -24,7 +24,7 @@
 | 标签切换 | Kumo `Tabs` |
 | 表格 | Kumo `Table` |
 | 表格拖动 | Kumo `Table.ResizeHandle` |
-| 弹窗 | Kumo `Dialog` |
+| 弹窗 | Kumo `LayerDialog`；基础 `Dialog` 自 2.21 起标记为 `@deprecated`，仅保留给多个并列业务按钮或固定高度画布等存量场景 |
 | 结构化弹窗（Title + Body + Actions） | Kumo `LayerDialog`，主操作按钮用 `LayerDialog.Action` |
 | 删除确认 | Kumo `DeleteResource` |
 | 通知 | Kumo `Toasty` / `createKumoToastManager` |
@@ -72,7 +72,7 @@
 未来 major 版本移除）。**本项目刻意保留 `size="sm"`，不迁移**：
 
 - 原因：`Toolbar.Button` / `Toolbar.Input` / `Toolbar.Link` / `Toolbar.InputGroup` 的尺寸由 Toolbar
-  上下文强制注入（其 Props 已 Omit `size`，无法单独设置），官方在 2.17.0 没有任何「非废弃」的紧凑
+  上下文强制注入（其 Props 已 Omit `size`，无法单独设置），官方在 2.17.0 起仍没有任何「非废弃」的紧凑
   路径。项目 17 处导出/导入工具栏全部使用这些子部件，移除 `size="sm"` 会把行内控件从 sm 撑到 base，
   违反本页「Toolbar 使用 size=sm」的密度规则。
 - 处置：维持 `size="sm"`；lint 若拦截该废弃项，走白名单放行并引用本条。
@@ -161,7 +161,7 @@ toast.info('状态已刷新');
 </LayerDialog.Actions>
 ```
 
-- `Actions` 内只能有一个 `LayerDialog.Action`；需要多个并列业务按钮时改用基础 `Dialog`。
+- `Actions` 内只能有一个 `LayerDialog.Action`；需要多个并列业务按钮时改用基础 `Dialog`（注意：Kumo 2.21 起基础 `Dialog` 已标记 `@deprecated`，仅用于这类 `LayerDialog` 不支持的场景，新弹窗不要再新增基础 `Dialog`）。
 - 有关联的备选提交结果（如「保存为草稿」）时，用 `Action` 的 `menu` + `menuLabel` 渲染拆分按钮，不要塞第二个按钮。
 - 不可逆操作（删除）在 `LayerDialog.Alert` 内用 `variant="destructive"`。
 

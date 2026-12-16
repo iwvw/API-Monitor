@@ -44,7 +44,6 @@ describe('showToast', () => {
       variant: 'success',
       isManual: true,
     });
-    expect(mockAdd.mock.calls[0][0].className).toContain('scale-90 origin-top-right !p-3 !min-h-10');
   });
 
   it('defaults the type to info and keeps isManual', () => {
@@ -65,7 +64,7 @@ describe('showToast', () => {
 
   it('merges className from the payload', () => {
     showToast({ title: 't', className: 'extra-class' }, 'warning');
-    expect(mockAdd.mock.calls[0][0].className).toContain('extra-class');
+    expect(mockAdd.mock.calls[0][0].className).toBe('extra-class');
   });
 
   it('respects source.duration over the default', () => {

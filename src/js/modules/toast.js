@@ -22,7 +22,6 @@ const normalizeToast = (type, messageOrOptions, options = {}) => {
     description,
     variant: source.variant || source.type || type,
     timeout: source.duration ?? options.duration,
-    className: `scale-90 origin-top-right !p-3 !min-h-10 ${source.className || options.className || ''}`
   };
 };
 

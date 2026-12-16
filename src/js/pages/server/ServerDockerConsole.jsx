@@ -1509,7 +1509,7 @@ export default function ServerDockerConsole(props) {
                                         skipConfirm: true,
                                       });
                                     }}
-                                    className="text-kumo-danger disabled:opacity-40"
+                                    className="text-kumo-danger"
                                     title={isBuiltinNetwork ? '内置网络不可删除' : '删除网络'}
                                   >
                                     {removePending ? (
