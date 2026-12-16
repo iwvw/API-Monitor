@@ -708,9 +708,6 @@ export default function ServerModals(props) {
                     placeholder="prod-agent-01"
                   />
 
-                  <div className="rounded-lg border border-kumo-line bg-kumo-recessed/35 p-3 text-[11px] leading-relaxed text-kumo-subtle">
-                    Agent 模式会创建或复用主机记录，并生成目标机器上的安装命令。
-                  </div>
                   {quickDeployResult && (
                     <div className="flex flex-col gap-3">
                       <Select
