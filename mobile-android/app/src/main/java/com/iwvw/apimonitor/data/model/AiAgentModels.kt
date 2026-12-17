@@ -27,14 +27,30 @@ data class AgentInstance(
     @SerialName("createdAt") val createdAt: String = "",
     @SerialName("updatedAt") val updatedAt: String = "",
 ) {
+    /**
+     * 是否在运行。
+     *
+     * 列表接口默认不带 `probe=1`，此时后端返回的 `lifecycle` 与 `status` 都是零值
+     * （`managed=false`、`online=false`），直接取值会让在跑的主机全部显示「已停止」。
+     * 因此没有可靠运行信息时按「未知」处理，由 UI 显示为未确定，而不是伪造成已停止。
+     */
     val running: Boolean
-        get() = status?.running ?: lifecycle?.running ?: false
+        get() {
+            lifecycle?.let { if (it.managed) return it.running }
+            status?.let { if (it.online) return true }
+            return false
+        }
+
+    /** 运行状态是否已知：未探测（两个来源都没有有效值）时为 false。 */
+    val runningKnown: Boolean
+        get() = lifecycle?.managed == true || status?.online == true
 
     val crashed: Boolean
         get() = lifecycle?.crashed ?: false
 
+    /** 是否支持托管：只在 Agent 明确声明能力时为 true，未探测时不做断言。 */
     val supported: Boolean
-        get() = lifecycle?.supported ?: true
+        get() = lifecycle?.supported == true
 
     val displayName: String
         get() = label.ifBlank { hostName.ifBlank { id.take(8) } }
@@ -44,6 +60,8 @@ data class AgentInstance(
             !hostOnline -> "主机离线"
             crashed -> "已崩溃"
             running -> "运行中"
+            // 未探测不能当成「已停止」：那是没有依据的结论。
+            !runningKnown -> "状态未知"
             else -> "已停止"
         }
 }
@@ -55,6 +73,8 @@ data class AgentInstanceStatus(
     @SerialName("hostOnline") val hostOnline: Boolean = false,
     @SerialName("portListening") val portListening: Boolean = false,
     @SerialName("processRunning") val processRunning: Boolean = false,
+    // 实测版本只在列表带 probe=1 或详情接口里出现；缺失表示未探测，不是「没有版本」。
+    @SerialName("detectedVersion") val detectedVersion: String = "",
 )
 
 @Serializable

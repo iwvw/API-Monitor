@@ -238,7 +238,8 @@ private fun InstanceCard(
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(
                     active = instance.running && !instance.crashed,
-                    neutral = !instance.running,
+                    // 未探测（状态未知）用中性点，不能画成「已停止」的灰点。
+                    neutral = !instance.running || !instance.runningKnown,
                 )
                 Text(
                     text = instance.stateLabel,

@@ -39,6 +39,7 @@ import {
   buildInstanceDetailGroups,
   formatResource,
   instanceStatus,
+  instanceVersion,
 } from '../../modules/aiagentInstanceStatus.js';
 import {
   AUTO_REFRESH_INTERVAL_MS,
@@ -56,6 +57,7 @@ const AI_AGENT_INSTANCE_COLUMNS = [
   { id: 'provider', role: 'meta', minWidth: 96, idealWidth: 128, maxWidth: 176, align: 'center' },
   { id: 'host', role: 'content', minWidth: 150, grow: 1, align: 'center', verticalAlign: 'middle' },
   { id: 'port', role: 'number', align: 'center' },
+  { id: 'version', role: 'meta', minWidth: 88, idealWidth: 112, maxWidth: 144, align: 'center' },
   { id: 'status', role: 'status', align: 'center' },
   { id: 'memory', role: 'number', align: 'center' },
   { id: 'cpu', role: 'number', align: 'center' },
@@ -288,7 +290,7 @@ function InstanceTable({
 }) {
   return (
     <div className="overflow-x-auto">
-      <AppTable tableId="ai-agent-instances" columns={AI_AGENT_INSTANCE_COLUMNS} className="min-w-[1140px]">
+      <AppTable tableId="ai-agent-instances" columns={AI_AGENT_INSTANCE_COLUMNS} className="min-w-[1240px]">
         <Table.Header variant="compact">
           <Table.Row>
             <Table.Head>
@@ -306,6 +308,7 @@ function InstanceTable({
             <Table.Head className="text-center">Provider</Table.Head>
             <Table.Head className="text-center">主机</Table.Head>
             <Table.Head className="text-center">端口</Table.Head>
+            <Table.Head className="text-center">版本</Table.Head>
             <Table.Head className="text-center">状态</Table.Head>
             <Table.Head className="text-center">内存</Table.Head>
             <Table.Head className="text-center">CPU</Table.Head>
@@ -315,6 +318,7 @@ function InstanceTable({
         <Table.Body>
           {instances.map(instance => {
             const status = instanceStatus(instance);
+            const version = instanceVersion(instance);
             return (
               <Table.Row key={instance.id}>
                 <Table.Cell>
@@ -333,6 +337,24 @@ function InstanceTable({
                 <Table.Cell className="text-center">{instance.providerLabel || instance.provider}</Table.Cell>
                 <Table.Cell className="text-center">{instance.hostName || instance.serverId}</Table.Cell>
                 <Table.Cell className="text-center font-mono text-xs">{instance.port}</Table.Cell>
+                <Table.Cell className="text-center">
+                  <div className="flex items-center justify-center gap-1">
+                    <span className="font-mono text-xs">{version.label}</span>
+                    {/* 实测版本与 Provider 标签不符会让网关的鉴权分支走错，必须显式提示。 */}
+                    {version.mismatch && (
+                      <StatusBadge
+                        tone="warning"
+                        title={
+                          version.suggestion
+                            ? `实测版本与 Provider 标签不符，建议改标为 ${version.suggestion}`
+                            : '实测版本与 Provider 标签不符'
+                        }
+                      >
+                        ?
+                      </StatusBadge>
+                    )}
+                  </div>
+                </Table.Cell>
                 <Table.Cell>
                   <div className="flex items-center justify-center gap-1.5">
                     <StatusBadge tone={status.tone} title={status.detail}>

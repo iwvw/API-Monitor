@@ -158,8 +158,9 @@ type InstanceState struct {
 	CPUPercent float32        `json:"cpuPercent,omitempty"`
 	ProbedAt   string         `json:"probedAt,omitempty"`
 	Error      string         `json:"error,omitempty"`
-	// DetectedVersion 是实测 opencode 的主版本（"1" / "2"），探测失败时为空。
-	// 由版本探测对实例端口发起 /api/info（v2）与 /global/health（v1）判定。
+	// DetectedVersion 是实测 opencode 的完整版本号（如 "1.18.34" / "2.0.28"），
+	// 探测失败时为空。由版本探测对实例端口发起 /api/info（v2）与
+	// /global/health（v1）读取响应体 version 字段得到。
 	DetectedVersion string `json:"detectedVersion,omitempty"`
 	// VersionMismatch 为真表示实测版本与实例的 Provider 标签不一致。
 	VersionMismatch bool `json:"versionMismatch,omitempty"`

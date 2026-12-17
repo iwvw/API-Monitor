@@ -1180,7 +1180,16 @@ func (s *Service) handleInstanceStatus(w http.ResponseWriter, r *http.Request, i
 	}
 	// 探测需要往返主机 Agent（最长 8 秒），先归还唯一的 SQLite 连接再探测。
 	db.Close()
-	writeOK(w, s.probeInstance(r.Context(), instance))
+	state := s.probeInstance(r.Context(), instance)
+	// 详情页同样要展示版本：托管实例的状态取自 Agent 托管表，不带版本，
+	// 因此这里补一次版本探测（未托管的情况 probeInstance 已经做过）。
+	needsVersion := state.Online && state.DetectedVersion == ""
+	if needsVersion {
+		if provider, ok := LookupProvider(instance.Provider); ok && s.agentOnline(instance.ServerID) {
+			state = s.detectProviderVersion(r.Context(), state, instance, provider)
+		}
+	}
+	writeOK(w, state)
 }
 
 // handleBatchLifecycle 批量对多个实例执行同一生命周期操作。
@@ -1937,33 +1946,34 @@ func (s *Service) buildInstanceViewWithHosts(
 		// 读路径只读：收敛已移到 30 秒后台循环（convergeAllInstances），
 		// GET 列表不再产生启动/停止副作用。
 		//
-		// 托管实例（desired_state 非空）走 lifecycle 查询：它已包含端口与资源信息，
-		// 因此不必再单独发一次探测任务，每次刷新从 2-3 次主机往返降到 1 次。
-		// 未托管实例保持原有探测路径，行为与升级前完全一致。
-		managed := instance.DesiredState != ""
+		// lifecycle 一律查询：它既能给出能力标记（Supported），也能给出 Agent
+		// 实际托管的进程状态。未纳管的实例（desired_state 为空）也可能是存量
+		// 托管实例，此时 Agent 持有该进程，status 必须取自它，否则 running 恒为 false。
 		var lifecycle LifecycleState
-		switch {
-		case precomputedLifecycle != nil:
+		if precomputedLifecycle != nil {
 			lifecycle = *precomputedLifecycle
-		default:
-			// 无论托管与否都查一次 lifecycle 能力标记：queryLifecycle 对空
-			// DesiredState 会返回 Supported=true（仅查 Agent 能力，不往返主机），
-			// 让前端能区分「可托管」与「Agent 版本过旧」而不是一律报旧版本。
+		} else {
 			lifecycle = s.queryLifecycle(ctx, instance)
 		}
 		view.Lifecycle = lifecycle
 
-		if managed {
-			online := s.agentOnline(instance.ServerID)
+		online := s.agentOnline(instance.ServerID)
+		// Agent 托管时以它持有的进程表为准：它已包含端口、监听者关联与资源信息，
+		// 是同一个进程的事实来源，也不需要再发一次探测任务。
+		// 未托管（Agent 侧无此进程）时才走端口探测，保持升级前的行为。
+		if lifecycle.Managed {
 			view.Status = statusFromLifecycle(lifecycle, online)
-			// hostOnline 表示「主机 Agent 是否在线」，与「是否支持 lifecycle 能力」是两件事。
-			// lifecycle.Supported 只在 Agent 在线且上报了 aiagent_lifecycle_v1 时才为 true，
-			// 旧版 Agent 或能力缺失时会让 hostOnline 误报为 false，UI 因此显示「主机离线」。
-			view.HostOnline = online
+			// 版本探测与探测结果无关：托管实例同样要发起，否则版本列恒为空。
+			if online {
+				view.Status = s.detectProviderVersion(ctx, view.Status, instance, provider)
+			}
 		} else {
 			view.Status = s.probeInstance(ctx, instance)
-			view.HostOnline = view.Status.HostOnline
 		}
+		// hostOnline 表示「主机 Agent 是否在线」，与「是否支持 lifecycle 能力」是两件事。
+		// lifecycle.Supported 只在 Agent 在线且上报了 aiagent_lifecycle_v1 时才为 true，
+		// 旧版 Agent 或能力缺失时会让 hostOnline 误报为 false，UI 因此显示「主机离线」。
+		view.HostOnline = online
 	} else {
 		// 不探测的快速路径：status/lifecycle 保持零值表示「未探测」，但主机在线
 		// 状态必须填——它只是内存查 Agent 连接注册表，零成本。否则不带 probe 的
@@ -2038,6 +2048,8 @@ func (s *Service) resolveHostNames(ctx context.Context) map[string]string {
 // GET 请求不应触发进程启停。
 //
 // 未托管或能力不足时返回零值 + Supported 标记，让调用方知道「为什么没有状态」。
+// 存量实例的 desired_state 可能为空，但 Agent 仍在托管该进程，因此无论是否纳管
+// 都回读一次 Agent 托管表，用实际进程状态填充 lifecycle。
 func (s *Service) queryLifecycle(ctx context.Context, instance Instance) LifecycleState {
 	state := LifecycleState{}
 	if s.runtime == nil {
@@ -2050,16 +2062,17 @@ func (s *Service) queryLifecycle(ctx context.Context, instance Instance) Lifecyc
 		return state
 	}
 	state.Supported = true
-	if instance.DesiredState == "" {
-		// 未托管：能力可用但未纳管，返回 Supported 让前端可以展示「可托管」。
-		return state
-	}
-
+	// 即使未设期望状态（存量实例）也回读一次托管表：Agent 可能仍在托管该进程，
+	// 此时必须如实反映，否则 status.running 恒为 false，与「端口在监听」矛盾。
+	// 查询失败（老 Agent 不支持该任务、任务超时等）同样必须回落到真实探测：
+	// 复用生产库副本实测发现，Agent 控制连接在线、但这条任务走不通时，
+	// lifecycle 会是零值，若直接采信就会把「正在运行」显示成未运行。
 	statusCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	result, err := s.runtime.ProcessStatus(statusCtx, instance.ServerID, instance.ID)
 	if err != nil {
-		applog.Warn(ctx, "aiagent", "lifecycle query failed",
+		// 返回零值 lifecycle，调用方据此回落到端口探测；这里不能把失败当成「未运行」。
+		applog.Warn(ctx, "aiagent", "lifecycle query failed, falling back to probe",
 			"instance", instance.ID, "error", err.Error())
 		return state
 	}
@@ -2237,15 +2250,29 @@ func (s *Service) probeInstance(ctx context.Context, instance Instance) Instance
 //   - v2（2.0.x）：/api/* 前缀，GET /api/info 返回 200 且 body.version 为 2.x；
 //   - v1（1.x）：根路径 API，GET /global/health 返回 200 且 body.version 为 1.x。
 //
+// v2 的 /api/* 强制 Basic 鉴权，因此探测请求必须带上与网关相同的实例凭据，
+// 否则只会拿到 401、版本永远探测不到（实例被误判为「版本未知」且无法发现错标）。
+//
 // 探测失败（超时/非预期响应）只清空 DetectedVersion，不把实例判为离线。
 func (s *Service) detectProviderVersion(ctx context.Context, state InstanceState, instance Instance, provider Provider) InstanceState {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	version := s.roundTripProbeVersion(probeCtx, instance.ServerID, instance.Port, "/api/info", "2")
-	if version == "" {
-		version = s.roundTripProbeVersion(probeCtx, instance.ServerID, instance.Port, "/global/health", "1")
+	header := http.Header{}
+	if provider.InjectGatewayAuth {
+		header.Set("Authorization", BasicAuthHeader(instance.ID))
 	}
+	// 探测返回完整版本号（如 "1.18.34"），前端直接展示；主版本仅用于错标判定。
+	version := s.roundTripProbeVersion(probeCtx, instance.ServerID, instance.Port, "/api/info", "2", header)
+	if version == "" {
+		version = s.roundTripProbeVersion(probeCtx, instance.ServerID, instance.Port, "/global/health", "1", header)
+	}
+	return applyDetectedVersion(state, instance, provider, version)
+}
+
+// applyDetectedVersion 把实测版本写回状态，并按 Provider 标签判定错标。
+// 单独成函数便于详情/列表两条读路径复用同一套判定。
+func applyDetectedVersion(state InstanceState, instance Instance, provider Provider, version string) InstanceState {
 	if version == "" {
 		return state // 探测失败：保留已确认的在线状态，只是无法判定版本
 	}
@@ -2255,9 +2282,9 @@ func (s *Service) detectProviderVersion(ctx context.Context, state InstanceState
 	if provider.ID == "opencode-v2" {
 		expected = "2"
 	}
-	if version != expected {
+	if majorOf(version) != expected {
 		state.VersionMismatch = true
-		if version == "2" {
+		if majorOf(version) == "2" {
 			state.VersionSuggestion = "opencode-v2"
 		} else {
 			state.VersionSuggestion = "opencode"
@@ -2266,13 +2293,19 @@ func (s *Service) detectProviderVersion(ctx context.Context, state InstanceState
 	return state
 }
 
+// majorOf 取版本号首个数字段（如 "2.0.28" → "2"）。
+func majorOf(version string) string {
+	return strings.SplitN(strings.TrimSpace(version), ".", 2)[0]
+}
+
 // roundTripProbeVersion 发起一次经 Agent 数据通道的 HTTP GET，从响应体解析
-// version 字段，返回其主版本（wantMajor 匹配时）。失败或主版本不符返回空串。
-func (s *Service) roundTripProbeVersion(ctx context.Context, serverID string, port int, path, wantMajor string) string {
+// version 字段，返回完整的版本号字符串（如 "2.0.28"）；主版本与 wantMajor
+// 不符、请求失败或响应无法解析时返回空串。
+func (s *Service) roundTripProbeVersion(ctx context.Context, serverID string, port int, path, wantMajor string, header http.Header) string {
 	resp, err := s.runtime.RoundTrip(ctx, serverID, port, AgentHTTPRequest{
 		Method: http.MethodGet,
 		Path:   path,
-		Header: http.Header{},
+		Header: header,
 	})
 	if err != nil {
 		return ""
@@ -2291,12 +2324,11 @@ func (s *Service) roundTripProbeVersion(ctx context.Context, serverID string, po
 	if err := json.Unmarshal(body, &payload); err != nil || payload.Version == "" {
 		return ""
 	}
-	// 主版本取首个数字段（如 "2.0.28" → "2"）。
-	major := strings.SplitN(strings.TrimSpace(payload.Version), ".", 2)[0]
-	if major == wantMajor {
-		return major
+	version := strings.TrimSpace(payload.Version)
+	if majorOf(version) != wantMajor {
+		return ""
 	}
-	return ""
+	return version
 }
 
 // gatewayURL 生成客户端可用的网关绝对地址。优先使用请求上下文中的公开地址不可得，

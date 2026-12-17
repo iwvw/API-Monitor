@@ -86,7 +86,7 @@ func (r *stubRuntime) Diagnose(context.Context, string, string) (DiagnoseResult,
 }
 
 func (r *stubRuntime) RoundTrip(context.Context, string, int, AgentHTTPRequest) (AgentHTTPResponse, error) {
-	return AgentHTTPResponse{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(nil)}, nil
+	return AgentHTTPResponse{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
 }
 
 func (r *stubRuntime) OpenStream(context.Context, string, int) (io.ReadWriteCloser, error) {
@@ -289,12 +289,12 @@ func TestConvergeAllInstancesFiltersCorrectly(t *testing.T) {
 
 	service.convergeAllInstances(ctx)
 
-	// 两个实例都期望 running/未托管：只有 managed 会被查询。
+	// 收敛仍只针对期望 running 的实例（未托管实例不产生启停）。
 	runtime.mu.Lock()
 	statuses := runtime.statusHits
 	runtime.mu.Unlock()
 	if statuses != 1 {
-		t.Fatalf("只应为已设期望状态的实例查询状态，实际查询 %d 次", statuses)
+		t.Fatalf("只应为已设期望状态的实例收敛，实际查询 %d 次", statuses)
 	}
 	_ = managed
 	_ = unmanaged
@@ -329,24 +329,30 @@ func TestQueryLifecycleIsReadOnly(t *testing.T) {
 	}
 }
 
-// 未托管实例：能力可用时返回 Supported，但不发状态查询（省一次往返）。
-func TestQueryLifecycleSkipsUnmanaged(t *testing.T) {
+// 未托管（desired_state 为空）：能力可用时返回 Supported，且如实回读托管表。
+//
+// 这是 running 恒为 false 缺陷的回归点：存量实例的期望状态没有被回填，
+// 但 Agent 仍在托管该进程；不回读托管表就只能给出零值状态。
+func TestQueryLifecycleReadsManagedTableForUnmanagedInstance(t *testing.T) {
 	service := newTestService(t)
-	runtime := &stubRuntime{online: true, supportsLife: true}
+	runtime := &stubRuntime{
+		online: true, supportsLife: true,
+		current: LifecycleResult{Managed: true, Running: true, PID: 4321, ListenerMatchesProcess: true, PortListening: true},
+	}
 	service.SetAgentRuntime(runtime)
 
 	instance := Instance{ID: "inst_1", ServerID: "s1", Provider: "opencode", Port: 4096, Enabled: true}
 	state := service.queryLifecycle(context.Background(), instance)
 
 	_, _, statuses := runtime.counters()
-	if statuses != 0 {
-		t.Fatalf("未托管实例不应查询进程状态，实际 %d 次", statuses)
+	if statuses != 1 {
+		t.Fatalf("应回读一次托管表，实际 %d 次", statuses)
 	}
 	if !state.Supported {
 		t.Fatal("能力可用时应标记 Supported，供前端提示「可托管」")
 	}
-	if state.Managed {
-		t.Fatal("未托管实例不该报告 managed")
+	if !state.Managed || !state.Running {
+		t.Fatalf("Agent 仍在托管时应如实报告 managed/running，got %+v", state)
 	}
 }
 

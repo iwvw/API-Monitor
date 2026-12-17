@@ -145,6 +145,26 @@ export function formatResource(instance, kind) {
   return formatPercent(source.cpuPercent);
 }
 
+/**
+ * 实例当前实测的 opencode 版本展示。
+ *
+ * status.detectedVersion 是后端经主机 Agent 打实例端口（v2 走 `/api/info`，
+ * v1 走 `/global/health`）拿到的完整版本号，探测失败时字段缺失。缺失不伪造：
+ * 直接返回占位符，避免把「没探测到」显示成「v1」。
+ *
+ * @param {{status?: object}} instance
+ * @returns {{label: string, mismatch: boolean, suggestion: string}}
+ */
+export function instanceVersion(instance) {
+  const status = instance?.status || {};
+  const version = typeof status.detectedVersion === 'string' ? status.detectedVersion.trim() : '';
+  return {
+    label: version || '—',
+    mismatch: status.versionMismatch === true,
+    suggestion: status.versionSuggestion || '',
+  };
+}
+
 /** 运行时长格式化为「3天2小时」这类可读文本。0 或缺失返回占位符。 */
 export function formatUptime(seconds) {
   if (!seconds || seconds <= 0) return '—';
@@ -185,6 +205,7 @@ export function buildInstanceDetailGroups(instance) {
       { label: '主机', value: instance.hostName || instance.serverId || '—' },
       { label: '端口', value: String(instance.port ?? '—') },
       { label: '状态', value: instance.enabled ? '已启用' : '已停用' },
+      { label: 'opencode 版本', value: versionLabel(instance) },
     ],
   };
 
@@ -236,8 +257,14 @@ export function buildInstanceDetailGroups(instance) {
   return [identity, lifecycleGroup, probeGroup, accessGroup].filter(Boolean);
 }
 
-/** 期望状态的中文标签。空串表示不托管，这是存量实例的默认值。 */
-function desiredStateLabel(value) {
+/** 详情里的版本文本：版本 + 与 Provider 不符时的修正建议。 */
+function versionLabel(instance) {
+  const { label, mismatch, suggestion } = instanceVersion(instance);
+  if (!mismatch || !suggestion) return label;
+  return `${label}（建议改标为 ${suggestion}）`;
+}
+
+/** 期望状态的中文标签。空串表示不托管，这是存量实例的默认值。 */function desiredStateLabel(value) {
   if (value === 'running') return '运行中';
   if (value === 'stopped') return '已停止';
   return '不托管（仅探测）';

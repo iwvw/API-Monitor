@@ -7,6 +7,7 @@ import {
   formatResource,
   formatUptime,
   instanceStatus,
+  instanceVersion,
 } from './aiagentInstanceStatus.js';
 
 describe('instanceStatus — 托管实例', () => {
@@ -312,5 +313,55 @@ describe('buildInstanceDetailGroups', () => {
     const group = groups.find(g => g.title === '托管进程');
     const rows = Object.fromEntries(group.rows.map(r => [r.label, r.value]));
     expect(rows['内存']).toBe('512 MB');
+  });
+
+  it('基本信息展示实测 opencode 版本', () => {
+    const groups = buildInstanceDetailGroups({
+      id: 'i1',
+      provider: 'opencode-v2',
+      status: { detectedVersion: '2.0.28' },
+    });
+    const rows = Object.fromEntries(groups.find(g => g.title === '基本信息').rows.map(r => [r.label, r.value]));
+    expect(rows['opencode 版本']).toBe('2.0.28');
+  });
+
+  it('版本探测失败时展示占位符，不伪造成某个版本', () => {
+    const groups = buildInstanceDetailGroups({ id: 'i1', status: {} });
+    const rows = Object.fromEntries(groups.find(g => g.title === '基本信息').rows.map(r => [r.label, r.value]));
+    expect(rows['opencode 版本']).toBe('—');
+  });
+
+  it('版本与 Provider 标签不符时在详情里给出修正建议', () => {
+    const groups = buildInstanceDetailGroups({
+      id: 'i1',
+      provider: 'opencode',
+      status: { detectedVersion: '2.0.28', versionMismatch: true, versionSuggestion: 'opencode-v2' },
+    });
+    const rows = Object.fromEntries(groups.find(g => g.title === '基本信息').rows.map(r => [r.label, r.value]));
+    expect(rows['opencode 版本']).toBe('2.0.28（建议改标为 opencode-v2）');
+  });
+});
+
+describe('instanceVersion', () => {
+  it('取 status.detectedVersion 原样展示', () => {
+    expect(instanceVersion({ status: { detectedVersion: '1.18.34' } })).toEqual({
+      label: '1.18.34',
+      mismatch: false,
+      suggestion: '',
+    });
+  });
+
+  it('缺失与空串统一显示占位符', () => {
+    expect(instanceVersion({}).label).toBe('—');
+    expect(instanceVersion({ status: { detectedVersion: '  ' } }).label).toBe('—');
+    expect(instanceVersion(undefined).label).toBe('—');
+  });
+
+  it('透传版本不符标记与建议', () => {
+    const result = instanceVersion({
+      status: { detectedVersion: '1.18.34', versionMismatch: true, versionSuggestion: 'opencode' },
+    });
+    expect(result.mismatch).toBe(true);
+    expect(result.suggestion).toBe('opencode');
   });
 });
