@@ -1100,6 +1100,10 @@ fn parse_keepalive_request(head: &[u8]) -> Option<KeepAliveRequest> {
     let mut accept = String::new();
     let mut upgrade = String::new();
     let mut content_length: usize = 0;
+    // 客户端/网关显式声明的请求体类型。必须原样带到本机 opencode：
+    // `/api/experimental/fs/write` 只接受 `application/octet-stream` 的裸字节，
+    // 统一改写成 application/json 会被 opencode 直接回 415。
+    let mut content_type: Option<String> = None;
     // 需要转发到本机 opencode 的请求头（除逐跳头与由 reqwest 自行管理的头）。
     // 尤其 Authorization：opencode v2 的 /api/* 强制 Basic 鉴权，网关注入的
     // 凭据必须原样带到本机，否则 v2 实例一律 401。
@@ -1119,9 +1123,14 @@ fn parse_keepalive_request(head: &[u8]) -> Option<KeepAliveRequest> {
                 // 请求体长度：keep-alive 隧道的 body 必须按此从同一流读出后转发，
                 // 否则 POST 会以空 body 发出，且残留字节会被当成下一条请求头。
                 content_length = value.parse::<usize>().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("content-type") {
+                if !value.is_empty() {
+                    content_type = Some(value.to_string());
+                }
             }
-            // 逐跳头与 reqwest 自行管理的头（host/content-length/accept-encoding/
-            // content-type）不转发：前者语义仅限单跳，后者由本端重设。
+            // 逐跳头与由 reqwest 自行管理的头（host/content-length/accept-encoding）
+            // 不转发：前者语义仅限单跳，后者由本端重设。content-type 单独记录后
+            // 在转发时还原（见 handle_keepalive_request）。
             let lower = name.to_ascii_lowercase();
             let skip = matches!(
                 lower.as_str(),
@@ -1150,16 +1159,18 @@ fn parse_keepalive_request(head: &[u8]) -> Option<KeepAliveRequest> {
         method: method.to_string(),
         path: target.to_string(),
         content_length,
+        content_type,
         headers: forward_headers,
     })
 }
 
 /// 可复用隧道上的单条请求：方法 + 路径（含 query）+ 待读取的请求体长度
-/// + 需转发的请求头（如 Authorization）。
+/// + 客户端声明的 Content-Type + 需转发的请求头（如 Authorization）。
 struct KeepAliveRequest {
     method: String,
     path: String,
     content_length: usize,
+    content_type: Option<String>,
     headers: Vec<(String, String)>,
 }
 
@@ -1298,8 +1309,10 @@ where
 /// 保留状态码、Content-Type 与响应体；其余响应头不透传（Content-Length 由本端
 /// 按实际 body 重算，避免上游分块编码/长度不一致导致网关无法判定响应边界）。
 ///
-/// `body` 为已按 Content-Length 读满的请求体（GET 等无体请求为空）。同时透传
-/// Content-Type 之外的体语义不需要：opencode 以 JSON 为主，统一按 JSON 发送。
+/// `body` 为已按 Content-Length 读满的请求体（GET 等无体请求为空）。请求体存在时
+/// 按客户端声明的 Content-Type 转发（缺省 application/json）：opencode 的
+/// `/api/experimental/fs/write` 只接受 application/octet-stream 的裸字节，统一
+/// 改写成 JSON 会被上游回 415。
 async fn handle_keepalive_request(
     port: u16,
     request: &KeepAliveRequest,
@@ -1320,8 +1333,12 @@ async fn handle_keepalive_request(
         builder = builder.header(name.as_str(), value.as_str());
     }
     if !body.is_empty() {
+        let content_type = request
+            .content_type
+            .as_deref()
+            .unwrap_or("application/json");
         builder = builder
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_TYPE, content_type)
             .body(body.to_vec());
     }
 
@@ -1810,6 +1827,79 @@ mod tests {
         let head = b"POST /session/ses_1/prompt HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n\r\n";
         let req = parse_keepalive_request(head).expect("POST 应命中复用隧道");
         assert_eq!(req.method, "POST");
+        assert_eq!(req.content_type.as_deref(), Some("application/json"));
+    }
+
+    /// 请求体类型必须原样还原到本机 opencode：`/api/experimental/fs/write`
+    /// 只接受 application/octet-stream 的裸字节，统一改写成 JSON 会 415。
+    #[test]
+    fn keepalive_keeps_octet_stream_content_type() {
+        let head = b"POST /api/experimental/fs/write?path=%2Fx HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Length: 5\r\n\r\n";
+        let req = parse_keepalive_request(head).expect("写文件请求应命中复用隧道");
+        assert_eq!(req.content_type.as_deref(), Some("application/octet-stream"));
+        assert!(
+            !req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")),
+            "content-type 由 content_type 字段单独携带，不重复放进转发头"
+        );
+    }
+
+    /// 模拟本地 opencode：记录收到的请求头，供断言上游实际收到什么。
+    async fn capture_upstream_request(listener: TcpListener, body: &'static str) -> tokio::task::JoinHandle<String> {
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let n = socket.read(&mut buf).await.unwrap();
+            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            request
+        })
+    }
+
+    #[tokio::test]
+    async fn keepalive_forwards_client_content_type_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = capture_upstream_request(listener, r#"{"ok":true}"#).await;
+
+        let head = b"POST /api/experimental/fs/write?path=%2Fx HTTP/1.1\r\n\
+Host: 127.0.0.1\r\n\
+Content-Type: application/octet-stream\r\n\
+Content-Length: 5\r\n\r\n";
+        let req = parse_keepalive_request(head).expect("写文件请求应命中复用隧道");
+        let resp = handle_keepalive_request(port, &req, b"hello").await.unwrap();
+        assert!(String::from_utf8(resp).unwrap().starts_with("HTTP/1.1 200 OK"));
+
+        let upstream_head = upstream.await.unwrap();
+        assert!(
+            upstream_head.to_ascii_lowercase().contains("content-type: application/octet-stream"),
+            "上游必须收到 application/octet-stream: {upstream_head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keepalive_defaults_content_type_to_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = capture_upstream_request(listener, r#"{"ok":true}"#).await;
+
+        let head = b"POST /session/ses_1/prompt HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 3\r\n\r\n";
+        let req = parse_keepalive_request(head).expect("POST 应命中复用隧道");
+        let resp = handle_keepalive_request(port, &req, b"{}").await.unwrap();
+        assert!(String::from_utf8(resp).unwrap().starts_with("HTTP/1.1 200 OK"));
+
+        let upstream_head = upstream.await.unwrap();
+        assert!(
+            upstream_head.to_ascii_lowercase().contains("content-type: application/json"),
+            "缺省应按 application/json 转发: {upstream_head}"
+        );
     }
 
     /// Authorization 等业务头必须原样转发到本机 opencode（v2 的 /api/* 依赖
