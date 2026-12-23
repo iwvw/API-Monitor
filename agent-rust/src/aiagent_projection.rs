@@ -40,6 +40,7 @@ const V2_HEAVY_STATE_KEYS: [&str; 6] =
 /// v2 消息形状与 v1 不同：assistant 的 parts 收在 `content[]` 里（v1 是顶层 `parts[]`），
 /// 工具输出收在 `state.content[]`（v1 是 `state.output`）。语义一致：剥掉 reasoning
 /// 与工具大输出，保留对话文本与工具元数据壳，并回填 lightweight 统计。
+#[cfg(test)]
 pub fn project_v2_message_list(messages: &[Value]) -> Result<Vec<u8>, String> {
     let mut out: Vec<Value> = Vec::with_capacity(messages.len());
     for message in messages {
@@ -138,6 +139,7 @@ pub fn project_v2_context_meta_list(messages: &[Value]) -> Result<Vec<u8>, Strin
 /// 「会话绑定哪个模型」等权威状态，体积可忽略但缺了会掉功能。
 ///
 /// 展开某一轮的「已处理」块时，客户端仍按消息 id 自造游标回拉该轮完整 parts。
+#[cfg(test)]
 pub fn project_v2_turn_skeleton(messages: &[Value]) -> Result<Vec<u8>, String> {
     let out = project_v2_turn_skeleton_values(messages);
     serde_json::to_vec(&out).map_err(|err| format!("序列化轮次骨架失败: {}", err))
