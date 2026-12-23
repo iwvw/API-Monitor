@@ -408,7 +408,8 @@ $SUDO rm -f "$INSTALL_DIR/api-monitor-agent"
 $SUDO install -m 0755 "$TMP_AGENT" "$INSTALL_DIR/api-monitor-agent"
 
 echo "Creating systemd service..."
-$SUDO rm -rf /etc/systemd/system/api-monitor-agent.service.d
+# 不要清理 api-monitor-agent.service.d：里面可能有用户自定义的
+# API_MONITOR_FILE_ROOTS / relay 等 drop-in 配置。
 $SUDO tee /etc/systemd/system/api-monitor-agent.service > /dev/null <<EOF
 [Unit]
 Description=API Monitor Agent

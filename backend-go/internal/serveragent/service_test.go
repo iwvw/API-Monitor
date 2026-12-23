@@ -2825,6 +2825,9 @@ func TestAgentQuickInstallCreatesHostFromName(t *testing.T) {
 		!strings.Contains(res.Body.String(), "StartLimitIntervalSec=0") {
 		t.Fatalf("linux install script should enable systemd restart and watchdog supervision: %s", res.Body.String())
 	}
+	if strings.Contains(res.Body.String(), "rm -rf /etc/systemd/system/api-monitor-agent.service.d") {
+		t.Fatalf("linux install script must preserve user drop-ins (file roots / relay): %s", res.Body.String())
+	}
 
 	res = perform(service, http.MethodGet, "/api/server/agent/install/linux/"+serverID+"/bad-key", "")
 	if res.Code != http.StatusUnauthorized {
