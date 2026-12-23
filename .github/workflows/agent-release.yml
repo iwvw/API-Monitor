@@ -77,19 +77,6 @@ jobs:
             output_name: agent-windows-amd64.exe
             build_flags: ""
             run_tests: "false"
-          # macOS:在 Apple Silicon runner 上交叉编译两种架构(Apple clang 自带
-          # x86_64 目标)。--no-default-features 关掉未在 Agent 源码中使用的
-          # nvml 依赖,避免 nvml-wrapper 在 darwin 上的构建差异。
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            output_name: agent-darwin-arm64
-            build_flags: "--no-default-features"
-            run_tests: "false"
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            output_name: agent-darwin-amd64
-            build_flags: "--no-default-features"
-            run_tests: "false"
 
     steps:
       - name: Checkout repository
@@ -148,11 +135,55 @@ jobs:
             dist/${{ matrix.output_name }}.sha256
           retention-days: 3
 
+  build-agent-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.0.0
+
+      - name: Set up Rust
+        uses: actions-rust-lang/setup-rust-toolchain@166cdcfd11aee3cb47222f9ddb555ce30ddb9659 # v1.17.0
+        with:
+          cache-workspaces: agent-rust
+
+      - name: Install macOS targets
+        shell: bash
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Remove cargo mirror config in CI
+        shell: bash
+        run: rm -f agent-rust/.cargo/config.toml
+
+      - name: Build and collect agents
+        working-directory: agent-rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          for pair in "aarch64-apple-darwin:agent-darwin-arm64" "x86_64-apple-darwin:agent-darwin-amd64"; do
+            target="${pair%%:*}"
+            output="${pair##*:}"
+            cargo build --target "$target" --release --no-default-features
+            mkdir -p ../dist
+            cp "target/$target/release/api-monitor-agent" "../dist/$output"
+            (cd ../dist && shasum -a 256 "$output" | awk '{print $1}' > "$output.sha256")
+          done
+
+      - name: Upload agent artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: agent-macos
+          path: |
+            dist/agent-darwin-arm64
+            dist/agent-darwin-arm64.sha256
+            dist/agent-darwin-amd64
+            dist/agent-darwin-amd64.sha256
+          retention-days: 3
+
   # ==========================================
   # 发布 Agent 产物
   # ==========================================
   publish-agent:
-    needs: build-agent
+    needs: [build-agent, build-agent-macos]
     runs-on: ubuntu-latest
     env:
       # 同仓库发布:GITHUB_TOKEN 即可(contents: write),无需额外 secret。
