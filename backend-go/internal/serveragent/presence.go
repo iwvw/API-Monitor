@@ -299,6 +299,13 @@ func (p *agentPresenceManager) check() {
 	}
 	for _, serverID := range offlineIDs {
 		p.applyOffline(serverID)
+		// 已经判定离线但连接仍挂在注册表里（例如心跳/指标停更但 socket 未断），
+		// 主动关掉旧连接，促使 Agent 重连并重新走认证与上报流程。
+		if p.service != nil && p.service.registry != nil {
+			if _, online := p.service.registry.Get(serverID); online {
+				p.service.registry.Disconnect(serverID)
+			}
+		}
 	}
 	for _, target := range refreshTargets {
 		p.refreshNotification(target.serverID, target.status)

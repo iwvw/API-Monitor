@@ -2820,6 +2820,11 @@ func TestAgentQuickInstallCreatesHostFromName(t *testing.T) {
 		!strings.Contains(res.Body.String(), "journalctl -u api-monitor-agent -n 50 --no-pager") {
 		t.Fatalf("linux install script should verify service start and print logs on failure: %s", res.Body.String())
 	}
+	if !strings.Contains(res.Body.String(), "Restart=always") ||
+		!strings.Contains(res.Body.String(), "WatchdogSec=90") ||
+		!strings.Contains(res.Body.String(), "StartLimitIntervalSec=0") {
+		t.Fatalf("linux install script should enable systemd restart and watchdog supervision: %s", res.Body.String())
+	}
 
 	res = perform(service, http.MethodGet, "/api/server/agent/install/linux/"+serverID+"/bad-key", "")
 	if res.Code != http.StatusUnauthorized {
@@ -2921,6 +2926,12 @@ func TestAgentQuickInstallCreatesHostFromName(t *testing.T) {
 	}
 	if !strings.Contains(resWin.Body.String(), `Move-Item -Path $TEMP_AGENT_PATH -Destination $AGENT_PATH -Force`) {
 		t.Fatalf("windows install script should atomically replace the agent binary: %s", resWin.Body.String())
+	}
+	// Windows 没有 systemd：launch.vbs 必须自己循环拉起崩溃/卡死退出的 Agent，
+	// 升级前还必须先停掉旧 supervisor，否则会与换二进制竞态。
+	if !strings.Contains(resWin.Body.String(), "WScript.Sleep 3000") ||
+		!strings.Contains(resWin.Body.String(), `Where-Object { $_.CommandLine -and $_.CommandLine -like "*$INSTALL_DIR\launch.vbs*" }`) {
+		t.Fatalf("windows install script should supervise the agent via launch.vbs loop and stop the old supervisor: %s", resWin.Body.String())
 	}
 	if !strings.Contains(resWin.Body.String(), `$DOWNLOADED_VERSION = (& $TEMP_AGENT_PATH --version 2>&1 | Out-String).Trim()`) ||
 		!strings.Contains(resWin.Body.String(), `Agent download completed: $DOWNLOADED_VERSION`) {

@@ -108,6 +108,11 @@ $CONFIG_PATH = "$INSTALL_DIR\config.json"
 
 Write-Host "Downloading Agent..."
 
+# launch.vbs 现在是自动重启的守护循环，必须先停掉它，否则换二进制时它会把旧进程拉起来。
+Get-CimInstance Win32_Process -Filter "Name = 'wscript.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$INSTALL_DIR\launch.vbs*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+
 $oldProcess = Get-Process -Name "api-monitor-agent" -ErrorAction SilentlyContinue
 if ($oldProcess) {
     Write-Host "Detected a running Agent process, stopping it..."
@@ -189,7 +194,10 @@ $VBS_CONTENT = @"
 Set WshShell = CreateObject("WScript.Shell")
 Set WshEnv = WshShell.Environment("PROCESS")
 If "$FILE_ROOTS_VALUE" <> "" Then WshEnv("API_MONITOR_FILE_ROOTS") = "$FILE_ROOTS_VALUE"
-WshShell.Run """$AGENT_PATH"" -s ""$SERVER_URL"" --id ""$SERVER_ID"" -k ""$AGENT_KEY"" -b", 0, False
+Do
+    WshShell.Run """$AGENT_PATH"" -s ""$SERVER_URL"" --id ""$SERVER_ID"" -k ""$AGENT_KEY"" -b", 0, True
+    WScript.Sleep 3000
+Loop
 "@
 
 Set-Content -Path $VBS_PATH -Value $VBS_CONTENT -Encoding ASCII
@@ -231,7 +239,8 @@ Write-Host "Agent is now running in the background"
 Write-Host ""
 Write-Host "Uninstall:"
 Write-Host "  1. Run: reg delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v APIMonitorAgent /f"
-Write-Host "  2. Delete: $INSTALL_DIR"
+Write-Host "  2. Stop the Agent and its launch.vbs supervisor (Task Manager or taskkill)"
+Write-Host "  3. Delete: $INSTALL_DIR"
 Write-Host ""
 
 if ($env:API_MONITOR_AGENT_INSTALL_DETACHED -eq "1") {

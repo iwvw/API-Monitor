@@ -408,10 +408,13 @@ $SUDO rm -f "$INSTALL_DIR/api-monitor-agent"
 $SUDO install -m 0755 "$TMP_AGENT" "$INSTALL_DIR/api-monitor-agent"
 
 echo "Creating systemd service..."
+$SUDO rm -rf /etc/systemd/system/api-monitor-agent.service.d
 $SUDO tee /etc/systemd/system/api-monitor-agent.service > /dev/null <<EOF
 [Unit]
 Description=API Monitor Agent
-After=network.target
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -419,7 +422,8 @@ User=root
 WorkingDirectory=$INSTALL_DIR
 %sExecStart=$INSTALL_DIR/api-monitor-agent -s $SERVER_URL --id $SERVER_ID -k $AGENT_KEY
 Restart=always
-RestartSec=10
+RestartSec=5
+WatchdogSec=90
 
 [Install]
 WantedBy=multi-user.target
