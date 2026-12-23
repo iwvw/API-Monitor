@@ -139,6 +139,11 @@ pub fn project_v2_context_meta_list(messages: &[Value]) -> Result<Vec<u8>, Strin
 ///
 /// 展开某一轮的「已处理」块时，客户端仍按消息 id 自造游标回拉该轮完整 parts。
 pub fn project_v2_turn_skeleton(messages: &[Value]) -> Result<Vec<u8>, String> {
+    let out = project_v2_turn_skeleton_values(messages);
+    serde_json::to_vec(&out).map_err(|err| format!("序列化轮次骨架失败: {}", err))
+}
+
+pub fn project_v2_turn_skeleton_values(messages: &[Value]) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     // 当前轮的累积状态
     let mut turn: Option<SkeletonTurn> = None;
@@ -227,7 +232,278 @@ pub fn project_v2_turn_skeleton(messages: &[Value]) -> Result<Vec<u8>, String> {
     }
     flush(&mut out, &mut turn, &mut pending_markers);
 
-    serde_json::to_vec(&out).map_err(|err| format!("序列化轮次骨架失败: {}", err))
+    out
+}
+
+pub fn slim_v2_messages_for_skeleton(messages: Vec<Value>) -> Vec<Value> {
+    messages.into_iter().map(slim_v2_message_for_skeleton).collect()
+}
+
+fn slim_v2_message_for_skeleton(message: Value) -> Value {
+    let Value::Object(mut obj) = message else {
+        return message;
+    };
+    let msg_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match msg_type.as_str() {
+        "user" => {
+            let mut kept = Map::new();
+            for key in ["id", "type", "time", "text"] {
+                if let Some(value) = obj.remove(key) {
+                    kept.insert(key.to_string(), value);
+                }
+            }
+            if let Some(Value::Array(files)) = obj.remove("files") {
+                let slim_files = files
+                    .iter()
+                    .map(slim_user_file_for_skeleton)
+                    .collect::<Vec<_>>();
+                kept.insert("files".to_string(), Value::Array(slim_files));
+            }
+            Value::Object(kept)
+        }
+        "assistant" => {
+            let mut kept = Map::new();
+            for key in ["id", "type", "time"] {
+                if let Some(value) = obj.remove(key) {
+                    kept.insert(key.to_string(), value);
+                }
+            }
+            if let Some(Value::Object(tokens)) = obj.remove("tokens") {
+                let mut slim_tokens = Map::new();
+                for key in ["output", "reasoning"] {
+                    if let Some(value) = tokens.get(key) {
+                        slim_tokens.insert(key.to_string(), value.clone());
+                    }
+                }
+                kept.insert("tokens".to_string(), Value::Object(slim_tokens));
+            }
+            let parts = match obj.remove("content") {
+                Some(Value::Array(parts)) => parts,
+                _ => Vec::new(),
+            };
+            kept.insert(
+                "content".to_string(),
+                Value::Array(slim_v2_parts_for_skeleton(parts)),
+            );
+            Value::Object(kept)
+        }
+        "synthetic" => {
+            let mut kept = Map::new();
+            if let Some(value) = obj.remove("type") {
+                kept.insert("type".to_string(), value);
+            }
+            if let Some(Value::String(text)) = obj.remove("text") {
+                let snippet: String = text.chars().take(512).collect();
+                kept.insert("text".to_string(), Value::String(snippet));
+            }
+            Value::Object(kept)
+        }
+        "idle" | "compaction" | "agent-switched" | "model-switched" | "location-switched" => {
+            Value::Object(obj)
+        }
+        _ => Value::Object(Map::new()),
+    }
+}
+
+fn slim_user_file_for_skeleton(file: &Value) -> Value {
+    let mut kept = Map::new();
+    let Some(obj) = file.as_object() else {
+        return Value::Object(kept);
+    };
+    for key in ["mime", "name", "filename"] {
+        if let Some(value) = obj.get(key) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(source) = obj.get("source") {
+        kept.insert("source".to_string(), sanitize_source_for_skeleton(source));
+    }
+    if let Some(Value::String(data)) = obj.get("data") {
+        if !data.is_empty() {
+            kept.insert(
+                "dataBytes".to_string(),
+                Value::from(base64_decoded_len(data)),
+            );
+        }
+    }
+    Value::Object(kept)
+}
+
+fn sanitize_source_for_skeleton(source: &Value) -> Value {
+    let Some(obj) = source.as_object() else {
+        return source.clone();
+    };
+    let mut kept = obj.clone();
+    if let Some(Value::String(uri)) = kept.get("uri") {
+        if uri.starts_with("data:") {
+            kept.insert("uri".to_string(), Value::String(String::new()));
+        }
+    }
+    Value::Object(kept)
+}
+
+fn slim_v2_parts_for_skeleton(parts: Vec<Value>) -> Vec<Value> {
+    let mut last_significant = "";
+    let mut last_text_index: Option<usize> = None;
+    for (index, part) in parts.iter().enumerate() {
+        let Some(obj) = part.as_object() else { continue };
+        match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+            "tool" => last_significant = "tool",
+            "text" => {
+                let non_empty = obj
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|text| !text.trim().is_empty())
+                    .unwrap_or(false);
+                if non_empty {
+                    last_significant = "text";
+                    last_text_index = Some(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    let keep_text_index = if last_significant == "text" {
+        last_text_index
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(parts.len());
+    for (index, part) in parts.into_iter().enumerate() {
+        let Value::Object(mut obj) = part else { continue };
+        let part_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        match part_type.as_str() {
+            "reasoning" => {
+                let mut kept = Map::new();
+                kept.insert("type".to_string(), Value::from("reasoning"));
+                out.push(Value::Object(kept));
+            }
+            "text" => {
+                let mut kept = Map::new();
+                kept.insert("type".to_string(), Value::from("text"));
+                if keep_text_index == Some(index) {
+                    if let Some(text) = obj.remove("text") {
+                        kept.insert("text".to_string(), text);
+                    }
+                } else {
+                    kept.insert("text".to_string(), Value::String(String::new()));
+                }
+                out.push(Value::Object(kept));
+            }
+            "tool" => {
+                let mut kept = Map::new();
+                kept.insert("type".to_string(), Value::from("tool"));
+                if let Some(time) = obj.remove("time") {
+                    kept.insert("time".to_string(), time);
+                }
+                if let Some(Value::Object(state)) = obj.remove("state") {
+                    kept.insert(
+                        "state".to_string(),
+                        Value::Object(slim_tool_state_for_skeleton(&state)),
+                    );
+                }
+                out.push(Value::Object(kept));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn slim_tool_state_for_skeleton(state: &Map<String, Value>) -> Map<String, Value> {
+    let mut kept = Map::new();
+    for key in ["status", "time"] {
+        if let Some(value) = state.get(key) {
+            kept.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(input) = state.get("input").and_then(Value::as_object) {
+        let mut slim_input = Map::new();
+        for key in ["description", "command"] {
+            if let Some(value) = input.get(key) {
+                slim_input.insert(key.to_string(), value.clone());
+            }
+        }
+        if !slim_input.is_empty() {
+            kept.insert("input".to_string(), Value::Object(slim_input));
+        }
+    }
+    let mut has_shell_id = false;
+    if let Some(metadata) = state.get("metadata").and_then(Value::as_object) {
+        let mut slim_metadata = Map::new();
+        if let Some(shell_id) = metadata.get("shellID") {
+            slim_metadata.insert("shellID".to_string(), shell_id.clone());
+            has_shell_id = true;
+        }
+        if let Some(filediff) = metadata.get("filediff").and_then(Value::as_object) {
+            let mut entry = Map::new();
+            for key in ["filePath", "filepath", "additions", "deletions"] {
+                if let Some(value) = filediff.get(key) {
+                    entry.insert(key.to_string(), value.clone());
+                }
+            }
+            if !entry.is_empty() {
+                slim_metadata.insert("filediff".to_string(), Value::Object(entry));
+            }
+        }
+        if let Some(Value::Array(files)) = metadata.get("files") {
+            let mut slim_files = Vec::new();
+            for file in files {
+                let Some(file) = file.as_object() else { continue };
+                let mut entry = Map::new();
+                for key in ["filePath", "filepath", "additions", "deletions"] {
+                    if let Some(value) = file.get(key) {
+                        entry.insert(key.to_string(), value.clone());
+                    }
+                }
+                if !entry.is_empty() {
+                    slim_files.push(Value::Object(entry));
+                }
+            }
+            if !slim_files.is_empty() {
+                slim_metadata.insert("files".to_string(), Value::Array(slim_files));
+            }
+        }
+        if !slim_metadata.is_empty() {
+            kept.insert("metadata".to_string(), Value::Object(slim_metadata));
+        }
+    }
+    if !has_shell_id {
+        if let Some(snippet) = extract_shell_id_snippet(state) {
+            let content = vec![serde_json::json!({ "type": "text", "text": snippet })];
+            kept.insert("content".to_string(), Value::Array(content));
+        }
+    }
+    kept
+}
+
+fn extract_shell_id_snippet(state: &Map<String, Value>) -> Option<String> {
+    let items = state.get("content")?.as_array()?;
+    let mut joined = String::new();
+    for item in items {
+        let Some(obj) = item.as_object() else { continue };
+        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+            joined.push_str(text);
+        } else if let Some(text) = obj.get("content").and_then(Value::as_str) {
+            joined.push_str(text);
+        }
+    }
+    let start = joined.find("shell ID: ")?;
+    let rest = &joined[start..];
+    if let Some(end) = rest.find(')') {
+        let snippet = &rest[..=end];
+        return Some(snippet.chars().take(200).collect());
+    }
+    Some(rest.chars().take(200).collect())
 }
 
 /// 一轮的累积器：用户提问 + 过程统计 + 最后一段正文。
@@ -312,9 +588,11 @@ impl SkeletonTurn {
                             }
                         }
                         if let Some(source) = f.get("source") {
-                            kept.insert("source".to_string(), source.clone());
+                            kept.insert("source".to_string(), sanitize_source_for_skeleton(source));
                         }
-                        if let Some(Value::String(data)) = f.get("data") {
+                        if let Some(bytes) = f.get("dataBytes").and_then(Value::as_u64) {
+                            kept.insert("sizeBytes".to_string(), Value::from(bytes));
+                        } else if let Some(Value::String(data)) = f.get("data") {
                             kept.insert(
                                 "sizeBytes".to_string(),
                                 Value::from(base64_decoded_len(data)),
@@ -901,6 +1179,195 @@ fn compact_compaction_marker(message: &Value) -> Value {
         }
     }
     Value::Object(obj)
+}
+
+pub const V2_PROCESS_OUTPUT_MAX_BYTES: usize = 64 * 1024;
+const V2_PROCESS_TRUNCATION_MARKER: &str = "\n\n... output truncated ...\n\n";
+
+pub fn project_v2_message_value(message: Value) -> Value {
+    project_v2_message(message)
+}
+
+pub fn project_v2_process_messages(messages: Vec<Value>, max_output_bytes: usize) -> Vec<Value> {
+    messages
+        .into_iter()
+        .map(|message| project_v2_process_message(message, max_output_bytes))
+        .collect()
+}
+
+fn project_v2_process_message(message: Value, max_output_bytes: usize) -> Value {
+    let Value::Object(mut obj) = message else {
+        return message;
+    };
+    let msg_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match msg_type.as_str() {
+        "assistant" => {
+            obj.remove("summary");
+            if let Some(Value::Array(parts)) = obj.remove("content") {
+                let mut kept = Vec::with_capacity(parts.len());
+                for part in parts {
+                    if let Some(next) = project_v2_process_part(part, max_output_bytes) {
+                        kept.push(next);
+                    }
+                }
+                obj.insert("content".to_string(), Value::Array(kept));
+            }
+            Value::Object(obj)
+        }
+        "user" | "synthetic" => Value::Object(obj),
+        _ => Value::Object(Map::new()),
+    }
+}
+
+fn project_v2_process_part(part: Value, max_output_bytes: usize) -> Option<Value> {
+    let Value::Object(mut obj) = part else {
+        return Some(part);
+    };
+    let part_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    match part_type.as_str() {
+        "text" | "reasoning" => Some(Value::Object(obj)),
+        "tool" => {
+            if let Some(Value::Object(state)) = obj.get_mut("state") {
+                for key in [
+                    "attachments",
+                    "providerState",
+                    "providerResultState",
+                    "raw",
+                    "output",
+                ] {
+                    state.remove(key);
+                }
+                if let Some(Value::Array(items)) = state.remove("content") {
+                    let compacted = compact_v2_tool_content(items, max_output_bytes);
+                    state.insert("content".to_string(), Value::Array(compacted));
+                }
+                if let Some(error) = state.get_mut("error") {
+                    truncate_state_error(error, max_output_bytes);
+                }
+                if let Some(Value::Object(metadata)) = state.get_mut("metadata") {
+                    if let Some(Value::String(output)) = metadata.get_mut("output") {
+                        if output.len() > max_output_bytes {
+                            *output = truncate_utf8_head_tail(output, max_output_bytes);
+                        }
+                    }
+                }
+            }
+            Some(Value::Object(obj))
+        }
+        _ => None,
+    }
+}
+
+fn compact_v2_tool_content(items: Vec<Value>, max_output_bytes: usize) -> Vec<Value> {
+    let mut file_markers = Vec::new();
+    let mut text_parts: Vec<String> = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str).unwrap_or("") == "file" {
+            let uri = obj
+                .get("uri")
+                .or_else(|| obj.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let omitted = if let Some(declared) = obj.get("omittedBytes").and_then(Value::as_u64) {
+                declared
+            } else if let Some(comma) = uri.find(',') {
+                let bytes = if uri[..comma].contains("base64") {
+                    ((uri.len() - comma) * 3 / 4) as u64
+                } else {
+                    (uri.len() - comma) as u64
+                };
+                bytes
+            } else {
+                uri.len() as u64
+            };
+            let mut marker = Map::new();
+            marker.insert("type".to_string(), Value::from("file"));
+            if omitted > 0 {
+                marker.insert("omittedBytes".to_string(), Value::from(omitted));
+            }
+            file_markers.push(Value::Object(marker));
+            continue;
+        }
+        if let Some(text) = obj.get("text").and_then(Value::as_str) {
+            text_parts.push(text.to_string());
+        } else if let Some(text) = obj.get("content").and_then(Value::as_str) {
+            text_parts.push(text.to_string());
+        }
+    }
+    let mut out = file_markers;
+    let joined = text_parts.join("");
+    if !joined.is_empty() {
+        let truncated = truncate_utf8_head_tail(&joined, max_output_bytes);
+        let mut text_item = Map::new();
+        text_item.insert("type".to_string(), Value::from("text"));
+        text_item.insert("text".to_string(), Value::String(truncated));
+        out.push(Value::Object(text_item));
+    }
+    out
+}
+
+fn truncate_state_error(error: &mut Value, max_bytes: usize) {
+    match error {
+        Value::String(text) if text.len() > max_bytes => {
+            *text = truncate_utf8_head_tail(text, max_bytes);
+        }
+        Value::Object(obj) => {
+            if let Some(Value::String(message)) = obj.get_mut("message") {
+                if message.len() > max_bytes {
+                    *message = truncate_utf8_head_tail(message, max_bytes);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn truncate_utf8_head_tail(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let marker_budget = V2_PROCESS_TRUNCATION_MARKER.len();
+    if max_bytes <= marker_budget + 4 {
+        return text.chars().take(max_bytes.max(16)).collect();
+    }
+    let remaining = max_bytes - marker_budget;
+    let head_budget = remaining / 2;
+    let tail_budget = remaining - head_budget;
+    let head_end = floor_char_boundary(text, head_budget);
+    let tail_start = ceil_char_boundary(text, text.len() - tail_budget);
+    format!(
+        "{}{}{}",
+        &text[..head_end],
+        V2_PROCESS_TRUNCATION_MARKER,
+        &text[tail_start..]
+    )
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i > 0 && !text.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut i = index.min(text.len());
+    while i < text.len() && !text.is_char_boundary(i) {
+        i += 1;
+    }
+    i
 }
 
 fn project_v2_message(message: Value) -> Value {
@@ -1962,6 +2429,229 @@ mod tests {
         assert!(
             !String::from_utf8_lossy(&skeleton).contains("\"data\":\"iVBOR"),
             "骨架里不应残留 base64 图片正文"
+        );
+    }
+
+    #[test]
+    fn slim_skeleton_matches_full_skeleton_and_drops_heavy_payloads() {
+        let big_output = "x".repeat(200_000);
+        let big_base64 = "A".repeat(300_000);
+        let messages = vec![
+            json!({
+                "type": "user", "id": "u1", "time": { "created": 1000 }, "text": "看图",
+                "files": [{
+                    "mime": "image/png", "name": "a.png",
+                    "source": { "type": "inline", "uri": "data:image/png;base64,AAAA" },
+                    "data": big_base64
+                }]
+            }),
+            json!({
+                "type": "assistant", "id": "a1",
+                "time": { "created": 1010, "completed": 1100, "streamed": 1090, "firstToken": 1020 },
+                "tokens": { "output": 50, "reasoning": 20 },
+                "content": [
+                    { "type": "reasoning", "text": "think" },
+                    { "type": "text", "text": "先看看" },
+                    {
+                        "type": "tool", "name": "bash",
+                        "time": { "created": 1020, "completed": 1060 },
+                        "state": {
+                            "status": "completed",
+                            "input": { "description": "run", "command": "ls" },
+                            "time": { "start": 1020, "end": 1060 },
+                            "content": [
+                                { "type": "text", "text": big_output },
+                                { "type": "file", "uri": "data:image/png;base64,BBBB" }
+                            ],
+                            "metadata": {
+                                "shellID": "sh_abc1",
+                                "filediff": { "filePath": "a.ts", "additions": 3, "deletions": 1, "patch": big_output }
+                            }
+                        }
+                    },
+                    { "type": "text", "text": "完成" }
+                ]
+            }),
+            json!({
+                "type": "assistant", "id": "a2",
+                "time": { "created": 1101, "completed": 1200 },
+                "content": [{ "type": "text", "text": "最终回答" }]
+            }),
+            json!({ "type": "synthetic", "text": format!("<shell id=\"sh_abc1\" state=\"completed\">{}", "y".repeat(2000)) }),
+            json!({ "type": "system", "text": big_output }),
+            json!({ "type": "idle", "outcome": "succeeded", "at": 1300 })
+        ];
+        let raw_skeleton = project_v2_turn_skeleton_values(&messages);
+        let slimmed = slim_v2_messages_for_skeleton(messages.clone());
+        let slim_skeleton = project_v2_turn_skeleton_values(&slimmed);
+        assert_eq!(slim_skeleton, raw_skeleton);
+
+        let raw_bytes = serde_json::to_vec(&messages).unwrap().len();
+        let slim_bytes = serde_json::to_vec(&slimmed).unwrap().len();
+        assert!(
+            slim_bytes * 4 < raw_bytes,
+            "slim 阶段应显著缩小原始消息: slim={slim_bytes} raw={raw_bytes}"
+        );
+        let replies = slim_skeleton[0]["replies"].as_array().unwrap();
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["text"], "完成");
+        assert_eq!(replies[1]["text"], "最终回答");
+        assert_eq!(slim_skeleton[0]["changedFiles"][0]["path"], "a.ts");
+        assert_eq!(slim_skeleton[0]["backgroundJobs"][0]["id"], "sh_abc1");
+    }
+
+    #[test]
+    fn process_projection_truncates_output_and_strips_binary_fields() {
+        let big_output = "z".repeat(120_000);
+        let messages = vec![
+            json!({
+                "type": "user", "id": "u1", "text": "hi",
+                "files": [{ "mime": "image/png", "data": "base64-user-data" }]
+            }),
+            json!({
+                "type": "assistant", "id": "a1",
+                "content": [
+                    { "type": "reasoning", "text": "思考" },
+                    {
+                        "type": "tool", "name": "bash",
+                        "state": {
+                            "status": "completed",
+                            "content": [
+                                { "type": "text", "text": big_output },
+                                { "type": "file", "uri": "data:image/png;base64,AAAA" }
+                            ],
+                            "attachments": [{ "data": "x" }],
+                            "providerState": { "secret": true },
+                            "metadata": { "diff": "keep", "output": "keep" }
+                        }
+                    },
+                    { "type": "file", "uri": "data:image/png;base64,AAAA" }
+                ]
+            }),
+            json!({
+                "type": "assistant", "id": "a2",
+                "content": [{ "type": "text", "text": "ok" }]
+            }),
+            json!({ "type": "idle", "outcome": "succeeded", "at": 1300 })
+        ];
+        let projected = project_v2_process_messages(messages, V2_PROCESS_OUTPUT_MAX_BYTES);
+        assert_eq!(projected.len(), 4);
+        assert_eq!(projected[0]["files"][0]["data"], "base64-user-data");
+        let assistant_content = projected[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_content.len(), 2);
+        let part = &assistant_content[1];
+        let state = &part["state"];
+        assert!(state.get("attachments").is_none());
+        assert!(state.get("providerState").is_none());
+        assert_eq!(state["metadata"]["diff"], "keep");
+        let content = state["content"].as_array().unwrap();
+        let file_marker = content.iter().find(|item| item["type"] == "file").unwrap();
+        assert!(file_marker["omittedBytes"].as_u64().unwrap() > 0);
+        let text_item = content.iter().find(|item| item["type"] == "text").unwrap();
+        let out = text_item["text"].as_str().unwrap();
+        assert!(out.len() <= V2_PROCESS_OUTPUT_MAX_BYTES);
+        assert!(out.contains("output truncated"));
+        assert!(projected[3].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_projection_pipeline() {
+        use std::time::Instant;
+        let output = "log line\n".repeat(6_000);
+        let image = "A".repeat(48_000);
+        let mut messages = Vec::new();
+        let mut user_id = 0usize;
+        for turn in 0..120usize {
+            let base = turn as i64 * 10_000;
+            messages.push(json!({
+                "type": "user", "id": format!("msg_u{turn}"),
+                "time": { "created": base }, "text": format!("请处理第 {turn} 个任务"),
+                "files": [{
+                    "mime": "image/png", "name": "shot.png",
+                    "source": { "type": "inline", "uri": format!("data:image/png;base64,{image}") },
+                    "data": image
+                }]
+            }));
+            for step in 0..8usize {
+                messages.push(json!({
+                    "type": "assistant", "id": format!("msg_a{turn}_{step}"),
+                    "time": { "created": base + step as i64 + 1, "completed": base + step as i64 + 2,
+                              "streamed": base + step as i64 + 2, "firstToken": base + step as i64 + 1 },
+                    "tokens": { "output": 120, "reasoning": 30 },
+                    "content": [
+                        { "type": "reasoning", "text": "思考过程".repeat(20) },
+                        { "type": "text", "text": if step == 7 { "已完成全部修改" } else { "继续执行下一步" } },
+                        { "type": "tool", "id": format!("call_{turn}_{step}"), "name": "bash",
+                          "time": { "created": base + step as i64, "completed": base + step as i64 + 1 },
+                          "state": {
+                              "status": "completed",
+                              "input": { "description": "run build", "command": "cargo test --all" },
+                              "time": { "start": base + step as i64, "end": base + step as i64 + 1 },
+                              "content": [
+                                  { "type": "text", "text": output },
+                                  { "type": "file", "uri": format!("data:image/png;base64,{image}") }
+                              ],
+                              "attachments": [{ "data": image }],
+                              "providerState": { "raw": output },
+                              "metadata": {
+                                  "shellID": format!("sh_{turn}_{step}"),
+                                  "filediff": { "filePath": "src/main.rs", "additions": 12, "deletions": 3, "patch": output }
+                              }
+                          }
+                        }
+                    ]
+                }));
+            }
+            user_id += 1;
+        }
+        let _ = user_id;
+        let message_count = messages.len();
+        let last_turn_start = messages.len() - 9;
+        let last_turn = messages[last_turn_start..].to_vec();
+        let raw_bytes = serde_json::to_vec(&messages).unwrap().len();
+
+        let started = Instant::now();
+        let full = project_v2_message_list(&messages).unwrap();
+        let full_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let raw_skeleton = project_v2_turn_skeleton(&messages).unwrap();
+        let raw_skeleton_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let slimmed = slim_v2_messages_for_skeleton(messages);
+        let slim_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let slim_bytes = serde_json::to_vec(&slimmed).unwrap().len();
+        let started = Instant::now();
+        let slim_skeleton = serde_json::to_vec(&project_v2_turn_skeleton_values(&slimmed)).unwrap();
+        let slim_skeleton_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let turn_projected = project_v2_process_messages(last_turn, V2_PROCESS_OUTPUT_MAX_BYTES);
+        let turn_bytes = serde_json::to_vec(&turn_projected).unwrap().len();
+        let turn_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        println!(
+            "messages={} raw={:.2}MB full={:.2}MB/{:.1}ms raw_skeleton={:.2}MB({}B)/{:.1}ms slim={:.2}MB/{:.1}ms slim_skeleton={:.2}MB({}B)/{:.1}ms turn={:.2}MB/{:.1}ms",
+            message_count,
+            raw_bytes as f64 / 1e6,
+            full.len() as f64 / 1e6,
+            full_ms,
+            raw_skeleton.len() as f64 / 1e6,
+            raw_skeleton.len(),
+            raw_skeleton_ms,
+            slim_bytes as f64 / 1e6,
+            slim_ms,
+            slim_skeleton.len() as f64 / 1e6,
+            slim_skeleton.len(),
+            slim_skeleton_ms,
+            turn_bytes as f64 / 1e6,
+            turn_ms
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&slim_skeleton).unwrap(),
+            serde_json::from_slice::<Value>(&raw_skeleton).unwrap()
         );
     }
 }

@@ -968,6 +968,15 @@ struct LightweightRequest {
 enum ProjectionMode {
     Full,
     Skeleton,
+    Turn,
+}
+
+fn projection_header(mode: ProjectionMode) -> &'static str {
+    match mode {
+        ProjectionMode::Skeleton => "skeleton",
+        ProjectionMode::Turn => "turn",
+        ProjectionMode::Full => "1",
+    }
 }
 
 /// 判断请求是否为「轻量消息列表」请求：GET + 带 X-Lightweight 头 +
@@ -1001,6 +1010,8 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
                 let v = value.trim();
                 if v.eq_ignore_ascii_case("skeleton") {
                     mode = Some(ProjectionMode::Skeleton);
+                } else if v.eq_ignore_ascii_case("turn") {
+                    mode = Some(ProjectionMode::Turn);
                 } else if v == "1" || v.eq_ignore_ascii_case("true") {
                     mode = Some(ProjectionMode::Full);
                 }
@@ -1402,10 +1413,7 @@ async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> 
                 200,
                 "application/json",
                 br#"{"data":[],"cursor":{}}"#,
-                &[("X-Lightweight", match request.mode {
-                    ProjectionMode::Skeleton => "skeleton",
-                    ProjectionMode::Full => "1",
-                })],
+                &[("X-Lightweight", projection_header(request.mode))],
             ));
         }
         return handle_v2_lightweight_request(
@@ -1415,6 +1423,7 @@ async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> 
             request.mode,
             query_param(&request.path, "cursor"),
             query_param(&request.path, "pages").and_then(|v| v.parse::<usize>().ok()),
+            query_param(&request.path, "turn"),
         )
         .await;
     }
@@ -1472,6 +1481,10 @@ const V2_SKELETON_FIRST_SCREEN_PAGES: usize = 3;
 const V2_SKELETON_MAX_PAGES: usize = V2_MESSAGE_MAX_PAGES;
 /// 轮次边界对齐时最多额外翻几页（见 `handle_v2_lightweight_request`）。
 const V2_SKELETON_BOUNDARY_MAX_PAGES: usize = 4;
+/// 按轮过程投影默认翻页上限，足以覆盖数千条消息的超长轮次。
+const V2_TURN_DEFAULT_PAGES: usize = 10;
+/// 按轮过程投影最多翻页数，防止病态轮次无限回源。
+const V2_TURN_MAX_PAGES: usize = 20;
 
 /// v2：内部按 cursor 翻页取全整段会话，逐页投影，拼成单个轻量响应。
 ///
@@ -1488,7 +1501,19 @@ async fn handle_v2_lightweight_request(
     mode: ProjectionMode,
     start_cursor: Option<&str>,
     page_budget_override: Option<usize>,
+    turn_id: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    if mode == ProjectionMode::Turn {
+        return handle_v2_turn_request(
+            port,
+            session_id,
+            authorization,
+            start_cursor,
+            page_budget_override,
+            turn_id,
+        )
+        .await;
+    }
     let mut collected: Vec<serde_json::Value> = Vec::new();
     let mut cursor: Option<String> = start_cursor.map(str::to_string);
     let mut pages = 0usize;
@@ -1498,15 +1523,31 @@ async fn handle_v2_lightweight_request(
             .unwrap_or(V2_SKELETON_FIRST_SCREEN_PAGES)
             .clamp(1, V2_SKELETON_MAX_PAGES),
         ProjectionMode::Full => V2_MESSAGE_MAX_PAGES,
+        ProjectionMode::Turn => unreachable!(),
     };
 
     loop {
-        let (items, next_cursor, status, body) =
-            fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await?;
-        if !status.is_success() {
-            // 第一页就失败：原样回传状态与 body，让客户端按错误路径处理。
-            return Ok(build_http_response(status.as_u16(), "application/json", &body, &[]));
-        }
+        let page = match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+            V2PageResult::Success(page) => page,
+            V2PageResult::HttpError { status, body } => {
+                // 第一页就失败：原样回传状态与 body，让客户端按错误路径处理。
+                return Ok(build_http_response(status.as_u16(), "application/json", &body, &[]));
+            }
+        };
+        let V2PageData {
+            items,
+            next_cursor,
+        } = page;
+        let items = match mode {
+            ProjectionMode::Full => items
+                .into_iter()
+                .map(crate::aiagent_projection::project_v2_message_value)
+                .collect::<Vec<_>>(),
+            ProjectionMode::Skeleton => {
+                crate::aiagent_projection::slim_v2_messages_for_skeleton(items)
+            }
+            ProjectionMode::Turn => unreachable!(),
+        };
         collected.extend(items);
         cursor = next_cursor;
         pages += 1;
@@ -1539,36 +1580,59 @@ async fn handle_v2_lightweight_request(
         {
             break;
         }
-        let (items, next_cursor, status, _) =
-            fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await?;
-        if !status.is_success() || items.is_empty() {
-            cursor = None;
-            break;
+        match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+            V2PageResult::Success(page) => {
+                let V2PageData {
+                    items,
+                    next_cursor,
+                } = page;
+                if items.is_empty() {
+                    cursor = None;
+                    break;
+                }
+                let items = match mode {
+                    ProjectionMode::Full => items
+                        .into_iter()
+                        .map(crate::aiagent_projection::project_v2_message_value)
+                        .collect::<Vec<_>>(),
+                    ProjectionMode::Skeleton => {
+                        crate::aiagent_projection::slim_v2_messages_for_skeleton(items)
+                    }
+                    ProjectionMode::Turn => unreachable!(),
+                };
+                collected.extend(items);
+                cursor = next_cursor;
+                pages += 1;
+                boundary_pages += 1;
+            }
+            V2PageResult::HttpError { status, .. } => {
+                // 临时失败不能把 cursor 置空：否则客户端会把「请求失败」当成
+                // 「已经到最早」，更早的历史轮次永久拉不到。保留 cursor 让下次重试。
+                eprintln!(
+                    "[aiagent] lightweight boundary page failed: HTTP {}",
+                    status
+                );
+                break;
+            }
         }
-        collected.extend(items);
-        cursor = next_cursor;
-        pages += 1;
-        boundary_pages += 1;
     }
 
-    // 收集顺序是 desc（最新在前）；骨架要按时间正序聚合轮次，先反转回来。
-    let (projected, header) = match mode {
+    let (data_value, header) = match mode {
         ProjectionMode::Skeleton => {
+            // 收集顺序是 desc（最新在前）；骨架要按时间正序聚合轮次，先反转回来。
             collected.reverse();
-            let skeleton = crate::aiagent_projection::project_v2_turn_skeleton(&collected)?;
-            (skeleton, "skeleton")
+            let skeleton =
+                crate::aiagent_projection::project_v2_turn_skeleton_values(&collected);
+            (serde_json::Value::Array(skeleton), "skeleton")
         }
-        ProjectionMode::Full => (
-            crate::aiagent_projection::project_v2_message_list(&collected)?,
-            "1",
-        ),
+        ProjectionMode::Full => (serde_json::Value::Array(collected), "1"),
+        ProjectionMode::Turn => unreachable!(),
     };
     // 组装与 v2 同构的响应。
     //   - `cursor.next` 非空 → 还有更早的页，客户端可带它继续请求；
     //   - `cursor.next` 为空 → 已到最早。
-    // 骨架档只翻前几页，因此通常会带回 next，这是「渐进加载」的基础。
     let envelope = serde_json::json!({
-        "data": serde_json::from_slice::<serde_json::Value>(&projected).unwrap_or(serde_json::Value::Array(collected)),
+        "data": data_value,
         "cursor": match cursor {
             Some(next) => serde_json::json!({ "next": next }),
             None => serde_json::json!({}),
@@ -1578,15 +1642,132 @@ async fn handle_v2_lightweight_request(
     Ok(build_http_response(200, "application/json", &out, &[("X-Lightweight", header)]))
 }
 
+async fn handle_v2_turn_request(
+    port: u16,
+    session_id: &str,
+    authorization: Option<&str>,
+    start_cursor: Option<&str>,
+    page_budget_override: Option<usize>,
+    turn_id: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let page_budget = page_budget_override
+        .unwrap_or(V2_TURN_DEFAULT_PAGES)
+        .clamp(1, V2_TURN_MAX_PAGES);
+    let mut collected: Vec<serde_json::Value> = Vec::new();
+    let mut cursor = start_cursor.map(str::to_string);
+    let mut pages = 0usize;
+    let mut found_turn = false;
+    while pages < page_budget {
+        let page = match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+            V2PageResult::Success(page) => page,
+            V2PageResult::HttpError { status, body } => {
+                if pages == 0 {
+                    return Ok(build_http_response(status.as_u16(), "application/json", &body, &[]));
+                }
+                eprintln!("[aiagent] turn page failed: HTTP {}", status);
+                break;
+            }
+        };
+        let V2PageData {
+            items,
+            next_cursor,
+        } = page;
+        if items.is_empty() {
+            cursor = next_cursor;
+            break;
+        }
+        let contains_turn = match turn_id {
+            Some(id) => items.iter().any(|message| {
+                message.get("type").and_then(serde_json::Value::as_str) == Some("user")
+                    && message.get("id").and_then(serde_json::Value::as_str) == Some(id)
+            }),
+            None => false,
+        };
+        collected.extend(items);
+        pages += 1;
+        cursor = next_cursor;
+        if contains_turn {
+            found_turn = true;
+            break;
+        }
+        if cursor.is_none() {
+            break;
+        }
+    }
+
+    let mut turn_messages = if found_turn {
+        if let Some(id) = turn_id {
+            if let Some(index) = collected.iter().position(|message| {
+                message.get("type").and_then(serde_json::Value::as_str) == Some("user")
+                    && message.get("id").and_then(serde_json::Value::as_str) == Some(id)
+            }) {
+                collected.truncate(index + 1);
+            }
+        }
+        cursor = None;
+        collected
+    } else {
+        collected
+    };
+    // 收集顺序是 desc（最新在前）；返回前恢复为时间正序。
+    turn_messages.reverse();
+    let projected = crate::aiagent_projection::project_v2_process_messages(
+        turn_messages,
+        crate::aiagent_projection::V2_PROCESS_OUTPUT_MAX_BYTES,
+    );
+    let envelope = serde_json::json!({
+        "data": projected,
+        "cursor": match cursor {
+            Some(next) => serde_json::json!({ "next": next }),
+            None => serde_json::json!({}),
+        }
+    });
+    let out =
+        serde_json::to_vec(&envelope).map_err(|err| format!("序列化过程投影失败: {}", err))?;
+    Ok(build_http_response(
+        200,
+        "application/json",
+        &out,
+        &[("X-Lightweight", projection_header(ProjectionMode::Turn))],
+    ))
+}
+
 /// 取一页 v2 消息：返回 (data 条目, 下一页游标, HTTP 状态, 原始 body)。
 ///
 /// `cursor` 为空时取最新一页（显式 desc），与官方客户端一致。
+#[derive(Deserialize)]
+struct V2MessagePageEnvelope {
+    #[serde(default)]
+    data: Vec<serde_json::Value>,
+    #[serde(default)]
+    cursor: Option<V2MessageCursor>,
+}
+
+#[derive(Deserialize)]
+struct V2MessageCursor {
+    #[serde(default)]
+    next: Option<String>,
+}
+
+struct V2PageData {
+    items: Vec<serde_json::Value>,
+    next_cursor: Option<String>,
+}
+
+enum V2PageResult {
+    Success(V2PageData),
+    HttpError {
+        status: reqwest::StatusCode,
+        body: Vec<u8>,
+    },
+}
+
 async fn fetch_v2_page(
     port: u16,
     session_id: &str,
     authorization: Option<&str>,
     cursor: Option<&str>,
-) -> Result<(Vec<serde_json::Value>, Option<String>, reqwest::StatusCode, Vec<u8>), String> {
+) -> Result<V2PageResult, String> {
     let mut url = format!(
         "http://127.0.0.1:{}/api/session/{}/message?limit={}",
         port,
@@ -1620,21 +1801,15 @@ async fn fetch_v2_page(
         .map_err(|err| format!("读取本机响应失败: {}", err))?
         .to_vec();
     if !status.is_success() {
-        return Ok((Vec::new(), None, status, body));
+        return Ok(V2PageResult::HttpError { status, body });
     }
-    let parsed: serde_json::Value =
+    let parsed: V2MessagePageEnvelope =
         serde_json::from_slice(&body).map_err(|err| format!("解析 v2 响应失败: {}", err))?;
-    let items = parsed
-        .get("data")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let next = parsed
-        .get("cursor")
-        .and_then(|c| c.get("next"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    Ok((items, next, status, body))
+    let next_cursor = parsed.cursor.and_then(|cursor| cursor.next);
+    Ok(V2PageResult::Success(V2PageData {
+        items: parsed.data,
+        next_cursor,
+    }))
 }
 
 /// 从 v2 路径 `/api/session/<id>/message` 取出 session id；非该形状返回 None。
@@ -1801,9 +1976,10 @@ fn agent_port_stream_url(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_http_response, extract_token, handle_keepalive_request, handle_reuse_request, listening_pid,
-        match_process, parse_keepalive_request, parse_lightweight_request, probe, process_resources,
-        read_request_body, redact_secrets, urlencoding, v2_session_id, KEEPALIVE_BODY_MAX,
+        build_http_response, extract_token, handle_keepalive_request, handle_reuse_request,
+        handle_v2_lightweight_request, listening_pid, match_process, parse_keepalive_request,
+        parse_lightweight_request, probe, process_resources, read_request_body, redact_secrets,
+        urlencoding, v2_session_id, KEEPALIVE_BODY_MAX, ProjectionMode,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -1945,6 +2121,184 @@ Host: 127.0.0.1:0\r\nUser-Agent: Go-http-client/1.1\r\nX-Lightweight: 1\r\nAccep
             r.unwrap().path,
             "/session/ses_f025d74e3ffeAFiATAbOPjoivR/message?limit=1"
         );
+    }
+
+    #[test]
+    fn matches_v2_turn_projection_request() {
+        let head = b"GET /api/session/ses_v2/message?limit=1&turn=msg_u1&cursor=cursor_next HTTP/1.1\r\n\
+Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\n\r\n";
+        let req = parse_lightweight_request(head).expect("turn 档应命中");
+        assert!(matches!(req.mode, ProjectionMode::Turn));
+        assert!(req.probe, "limit=1 应被识别为能力探测");
+    }
+
+    async fn serve_mock_opencode(
+        responses: Vec<(u16, String)>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let mut paths = Vec::new();
+            for (status, body) in responses {
+                let (mut socket, _) = match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    listener.accept(),
+                )
+                .await
+                {
+                    Ok(Ok(value)) => value,
+                    _ => break,
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                paths.push(path);
+                let reason = if status == 200 { "OK" } else { "Error" };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+            paths
+        });
+        (port, handle)
+    }
+
+    fn split_http_response(response: &[u8]) -> (String, Vec<u8>) {
+        let marker = b"\r\n\r\n";
+        let position = response
+            .windows(marker.len())
+            .position(|window| window == marker)
+            .expect("响应应包含头部结束标记");
+        let head = String::from_utf8_lossy(&response[..position]).to_string();
+        let body = response[position + marker.len()..].to_vec();
+        (head, body)
+    }
+
+    #[tokio::test]
+    async fn v2_turn_projection_fetches_full_turn_across_pages_and_truncates_output() {
+        let page1 = serde_json::json!({
+            "data": [
+                { "type": "assistant", "id": "a3", "content": [{ "type": "text", "text": "最后" }] },
+                { "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "中段" }] }
+            ],
+            "cursor": { "next": "cursor_p2" }
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [
+                {
+                    "type": "assistant", "id": "a1",
+                    "content": [
+                        { "type": "reasoning", "text": "思考" },
+                        {
+                            "type": "tool", "name": "bash",
+                            "state": {
+                                "status": "completed",
+                                "content": [{ "type": "text", "text": "z".repeat(100_000) }],
+                                "attachments": [{ "data": "x" }],
+                                "providerState": { "secret": true },
+                                "metadata": { "diff": "keep" }
+                            }
+                        }
+                    ]
+                },
+                {
+                    "type": "user", "id": "msg_u1", "text": "hello",
+                    "time": { "created": 1000 },
+                    "files": [{ "mime": "image/png", "data": "base64-user-data" }]
+                },
+                { "type": "assistant", "id": "a0", "content": [{ "type": "text", "text": "上一轮" }] }
+            ],
+            "cursor": { "next": "cursor_p3" }
+        })
+        .to_string();
+        let (port, server) =
+            serve_mock_opencode(vec![(200, page1), (200, page2)]).await;
+
+        let response = handle_v2_lightweight_request(
+            port,
+            "ses_t",
+            None,
+            ProjectionMode::Turn,
+            Some("cursor_next"),
+            None,
+            Some("msg_u1"),
+        )
+        .await
+        .unwrap();
+        let (head, body) = split_http_response(&response);
+        assert!(head.contains("X-Lightweight: turn"), "应回填 turn 档响应头: {head}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let data = parsed["data"].as_array().unwrap();
+        let ids: Vec<&str> = data
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["msg_u1", "a1", "a2", "a3"]);
+        assert_eq!(data[0]["files"][0]["data"], "base64-user-data");
+        let tool = &data[1]["content"].as_array().unwrap()[1];
+        let state = &tool["state"];
+        assert!(state.get("attachments").is_none());
+        assert!(state.get("providerState").is_none());
+        assert_eq!(state["metadata"]["diff"], "keep");
+        let text = state["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("output truncated"));
+        assert!(text.len() <= crate::aiagent_projection::V2_PROCESS_OUTPUT_MAX_BYTES);
+        assert!(parsed["cursor"].get("next").is_none(), "找到轮次起点后不应再带 next");
+
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 2);
+        assert!(paths[0].contains("cursor=cursor_next"), "首请求路径: {}", paths[0]);
+        assert!(paths[1].contains("cursor=cursor_p2"), "次请求路径: {}", paths[1]);
+    }
+
+    #[tokio::test]
+    async fn skeleton_boundary_failure_keeps_cursor_for_retry() {
+        let page1 = serde_json::json!({
+            "data": [
+                {
+                    "type": "assistant", "id": "a1",
+                    "time": { "created": 1, "completed": 2 },
+                    "content": [{ "type": "text", "text": "hi" }]
+                }
+            ],
+            "cursor": { "next": "cursor_boundary" }
+        })
+        .to_string();
+        let (port, server) = serve_mock_opencode(vec![
+            (200, page1),
+            (500, r#"{"error":"boom"}"#.to_string()),
+        ])
+        .await;
+
+        let response = handle_v2_lightweight_request(
+            port,
+            "ses_e",
+            None,
+            ProjectionMode::Skeleton,
+            None,
+            Some(1),
+            None,
+        )
+        .await
+        .unwrap();
+        let (head, body) = split_http_response(&response);
+        assert!(head.starts_with("HTTP/1.1 200"), "首屏应仍成功: {head}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            parsed["cursor"]["next"], "cursor_boundary",
+            "边界页失败时必须保留原游标，不能伪装成已到最早"
+        );
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 2);
     }
 
     /// SSE 是长连接，必须继续走独占通道；若误入复用隧道，复用后的连接会把
