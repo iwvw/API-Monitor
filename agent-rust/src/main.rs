@@ -23,6 +23,7 @@ mod relay_server;
 mod relay_server_test;
 mod offline_buffer;
 mod selfmetrics;
+mod self_watchdog;
 mod tcp_forwarder;
 mod remote_desktop;
 mod storage_server;
@@ -31,7 +32,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -56,6 +57,20 @@ use crate::remote_desktop::{
 use clap::Parser;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 主动发送 WebSocket Ping 的间隔。服务端 Engine.IO ping 间隔是 25 秒，
+/// 客户端额外每 15 秒发一次 Ping/Pong，既给代理保活，也让写入路径尽早暴露失败。
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+/// 连续这么久没有收到任何入站帧就认为连接已死（半开 TCP / 代理丢包）。
+/// 正常情况下服务端每 25 秒发一次 Engine.IO ping，客户端 Ping 还会收到 Pong，
+/// 75 秒等于连续错过 3 轮服务端心跳，足够区分短暂抖动和真断联。
+const WS_INBOUND_TIMEOUT: Duration = Duration::from_secs(75);
+/// 建连后等服务器完成认证的最长时间，避免卡在「连上了但永远不认证」的状态。
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+/// 连续这么久没有任何成功写出就认为写入侧已卡死（半开 TCP 发送缓冲满后
+/// `send().await` 可能永远不返回）。正常情况下客户端每 15 秒发一次 Ping，
+/// 上报队列也持续有数据，75 秒没有任何写出即可判定异常。
+const WS_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(75);
 
 // 1Panel 安装探测脚本（task_type 61）。
 // 只读检查：1pctl 命令、/opt/1panel 目录、8888 端口监听、systemd 服务状态。
@@ -448,12 +463,16 @@ async fn main() {
         }
     };
     persist_runtime_config(&config);
+    ensure_windows_launch_supervisor(&config);
     cleanup_legacy_backups();
 
     println!("  Server:   {}", config.server_url);
     println!("  ServerID: {}", config.server_id);
     println!("  Interval: {}ms", config.report_interval);
     println!("=================================================");
+
+    // 进程级自检看门狗：tokio 运行时整体卡死时主动退出，交给 systemd/launchd/VBS 拉起。
+    self_watchdog::start();
 
     // 恢复托管的 AI Agent 进程表：仍存活的保留，已死的等 supervisor 拉起。
     aiagent_lifecycle::reconcile_on_boot();
@@ -546,9 +565,13 @@ async fn main() {
 
 async fn connect_to_host(host: &str, port: u16) -> Result<TcpStream, String> {
     use tokio::net::lookup_host;
-    let addrs = lookup_host(format!("{}:{}", host, port))
-        .await
-        .map_err(|e| format!("DNS 解析失败: {}", e))?;
+    let addrs = tokio::time::timeout(
+        Duration::from_secs(10),
+        lookup_host(format!("{}:{}", host, port)),
+    )
+    .await
+    .map_err(|_| "DNS 解析超时".to_string())?
+    .map_err(|e| format!("DNS 解析失败: {}", e))?;
 
     let mut addrs: Vec<_> = addrs.collect();
     prefer_ipv4_addresses(&mut addrs);
@@ -628,10 +651,14 @@ async fn run_client(
         tls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
             .map_err(|e| format!("TLS 主机名无效: {}", e))?;
-        let tls_stream = tokio_rustls::TlsConnector::from(Arc::new(tls_config))
-            .connect(server_name, tcp_stream)
-            .await
-            .map_err(|e| format!("TLS 握手失败: {}", e))?;
+        let tls_stream = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_rustls::TlsConnector::from(Arc::new(tls_config))
+                .connect(server_name, tcp_stream),
+        )
+        .await
+        .map_err(|_| "TLS 握手超时".to_string())?
+        .map_err(|e| format!("TLS 握手失败: {}", e))?;
         MaybeTlsStream::Rustls(tls_stream)
     } else {
         MaybeTlsStream::Plain(tcp_stream)
@@ -653,8 +680,14 @@ async fn run_client(
     let (outbound, mut high_rx, mut normal_rx, mut low_rx) = OutboundQueues::new(self_metrics.clone());
     let outbound_writer = outbound.clone();
 
+    // 写出活跃时间：每成功发送一帧就刷新，连接看门狗据此发现写入侧卡死。
+    let outbound_epoch = Instant::now();
+    let last_outbound_ms = Arc::new(AtomicU64::new(0));
+    let last_outbound_writer = last_outbound_ms.clone();
+
     // Task to write outgoing messages to websocket
     let mut write_task = tokio::spawn(async move {
+        let mut next_ping = tokio::time::Instant::now() + WS_PING_INTERVAL;
         loop {
             let msg = if let Ok(msg) = high_rx.try_recv() {
                 msg
@@ -677,10 +710,36 @@ async fn run_client(
                         Some(msg) => msg,
                         None => return Err("低优先级发送通道已关闭".to_string()),
                     },
+                    _ = tokio::time::sleep_until(next_ping) => {
+                        if let Err(err) = ws_writer.send(Message::Ping(Vec::new().into())).await {
+                            return Err(format!("WebSocket Ping 写入失败: {}", err));
+                        }
+                        last_outbound_writer.store(
+                            outbound_epoch.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        next_ping = tokio::time::Instant::now() + WS_PING_INTERVAL;
+                        continue;
+                    }
                 }
             };
             if let Err(err) = ws_writer.send(Message::Text(msg.into())).await {
                 return Err(format!("WebSocket 写入失败: {}", err));
+            }
+            last_outbound_writer.store(
+                outbound_epoch.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+            // 上报队列持续有数据时 `try_recv` 会一直命中，这里补发到期 Ping。
+            if tokio::time::Instant::now() >= next_ping {
+                if let Err(err) = ws_writer.send(Message::Ping(Vec::new().into())).await {
+                    return Err(format!("WebSocket Ping 写入失败: {}", err));
+                }
+                last_outbound_writer.store(
+                    outbound_epoch.elapsed().as_millis() as u64,
+                    Ordering::Relaxed,
+                );
+                next_ping = tokio::time::Instant::now() + WS_PING_INTERVAL;
             }
         }
     });
@@ -703,9 +762,18 @@ async fn run_client(
     let latest_network_quality_clone = latest_network_quality.clone();
     let remote_desktop_clone = remote_desktop.clone();
     let offline_store_clone = offline_store.clone();
+    // 入站活跃时间（毫秒，基于同一单调时钟）：任何入站帧都刷新它，
+    // 由下面的连接看门狗判断是否已经长时间收不到服务端数据。
+    let inbound_epoch = Instant::now();
+    let last_inbound_ms = Arc::new(AtomicU64::new(0));
+    let last_inbound_task = last_inbound_ms.clone();
 
     let mut read_task = tokio::spawn(async move {
         while let Some(res) = ws_reader.next().await {
+            last_inbound_task.store(
+                inbound_epoch.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
             let text = match res {
                 Ok(Message::Text(t)) => t,
                 Ok(Message::Ping(_)) => {
@@ -1795,22 +1863,80 @@ async fn run_client(
         Err("WebSocket 读取循环结束".to_string())
     });
 
-    // Run both tasks concurrently until connection breaks
-    let conn_err = tokio::select! {
-        result = &mut write_task => {
-            read_task.abort();
-            match result {
-                Ok(Err(err)) => Err(err),
-                Ok(Ok(())) => Err("写入任务已结束".to_string()),
-                Err(err) => Err(format!("写入任务异常退出: {}", err)),
+    // 连接看门狗：半开 TCP / 代理静默丢包时，读写任务可能永远等不到错误。
+    // 认证阶段检查握手超时，认证后检查入站数据是否长期停更多久。
+    let mut liveness_watchdog = tokio::time::interval(Duration::from_secs(5));
+    liveness_watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    liveness_watchdog.tick().await;
+    let connected_at = Instant::now();
+
+    let conn_err = loop {
+        tokio::select! {
+            result = &mut write_task => {
+                read_task.abort();
+                break match result {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(())) => Err("写入任务已结束".to_string()),
+                    Err(err) => Err(format!("写入任务异常退出: {}", err)),
+                };
             }
-        }
-        result = &mut read_task => {
-            write_task.abort();
-            match result {
-                Ok(Err(err)) => Err(err),
-                Ok(Ok(())) => Err("读取任务已结束".to_string()),
-                Err(err) => Err(format!("读取任务异常退出: {}", err)),
+            result = &mut read_task => {
+                write_task.abort();
+                break match result {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(())) => Err("读取任务已结束".to_string()),
+                    Err(err) => Err(format!("读取任务异常退出: {}", err)),
+                };
+            }
+            _ = liveness_watchdog.tick() => {
+                let is_authenticated = *authenticated.lock().await;
+                if !is_authenticated {
+                    if connected_at.elapsed() >= WS_AUTH_TIMEOUT {
+                        eprintln!(
+                            "[Agent] WebSocket 连接 {} 秒内未完成认证，主动断开重连",
+                            WS_AUTH_TIMEOUT.as_secs()
+                        );
+                        read_task.abort();
+                        write_task.abort();
+                        break Err(format!(
+                            "WebSocket 认证超时（{} 秒）",
+                            WS_AUTH_TIMEOUT.as_secs()
+                        ));
+                    }
+                } else {
+                    let last_ms = last_inbound_ms.load(Ordering::Relaxed);
+                    let silent = inbound_epoch
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(last_ms));
+                    let out_last_ms = last_outbound_ms.load(Ordering::Relaxed);
+                    let out_silent = outbound_epoch
+                        .elapsed()
+                        .saturating_sub(Duration::from_millis(out_last_ms));
+                    if silent >= WS_INBOUND_TIMEOUT {
+                        eprintln!(
+                            "[Agent] WebSocket 已 {} 秒未收到服务端数据，判定连接失效，主动重连",
+                            silent.as_secs()
+                        );
+                        read_task.abort();
+                        write_task.abort();
+                        break Err(format!(
+                            "WebSocket 心跳超时（{} 秒无入站数据）",
+                            silent.as_secs()
+                        ));
+                    }
+                    if out_silent >= WS_OUTBOUND_TIMEOUT {
+                        eprintln!(
+                            "[Agent] WebSocket 已 {} 秒无法写出数据，判定写入卡死，主动重连",
+                            out_silent.as_secs()
+                        );
+                        read_task.abort();
+                        write_task.abort();
+                        break Err(format!(
+                            "WebSocket 写入超时（{} 秒无写出）",
+                            out_silent.as_secs()
+                        ));
+                    }
+                }
             }
         }
     };
@@ -2559,6 +2685,7 @@ elif command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files api-monit
     # so the unit and install directory must already be gone at that point.
     $SUDO systemctl disable api-monitor-agent.service || true
     $SUDO rm -f /etc/systemd/system/api-monitor-agent.service /usr/lib/systemd/system/api-monitor-agent.service
+    $SUDO rm -rf /etc/systemd/system/api-monitor-agent.service.d
     $SUDO rm -rf -- "$INSTALL_DIR"
     $SUDO systemctl stop api-monitor-agent.service || true
     $SUDO systemctl daemon-reload || true
@@ -2645,6 +2772,10 @@ try {{
     $newVersion = (& $TempAgentPath --version 2>&1 | Select-Object -Last 1)
 
     Start-Sleep -Seconds 2
+    # launch.vbs 现在是自动重启的守护循环，先停掉它，避免停掉 Agent 后它又把旧二进制拉起来。
+    Get-CimInstance Win32_Process -Filter "Name = 'wscript.exe'" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.CommandLine -and $_.CommandLine -like "*$LaunchVbs*" }} |
+        ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }}
     $running = Get-Process -Id $AgentPid -ErrorAction SilentlyContinue
     if ($running) {{
         Write-Host "Stopping current Agent PID $AgentPid"
@@ -2812,6 +2943,21 @@ fi
 sleep 1
 $SUDO install -m 0755 "$TMP_AGENT" "$AGENT_PATH"
 
+if [ "$HAS_SYSTEMD_SERVICE" = "1" ]; then
+    # 老主机的 unit 可能是旧模板，用 drop-in 补齐看门狗与重启策略，
+    # 不重写 ExecStart/密钥，升级后即可生效。
+    $SUDO mkdir -p /etc/systemd/system/api-monitor-agent.service.d
+    $SUDO tee /etc/systemd/system/api-monitor-agent.service.d/10-watchdog.conf >/dev/null <<'WATCHDOG_EOF'
+[Unit]
+StartLimitIntervalSec=0
+
+[Service]
+Restart=always
+RestartSec=5
+WatchdogSec=90
+WATCHDOG_EOF
+fi
+
 printf '{{"state":"succeeded","version":"%s"}}' "$NEW_VERSION" > "$RESULT_FILE" 2>/dev/null || true
 
 if [ "$SERVICE_KIND" = "launchd" ]; then
@@ -2901,6 +3047,60 @@ fn schedule_self_update_unix(
 ) -> Result<(), String> {
     Err("Unix self-update is not available on this platform".to_string())
 }
+
+/// 生成 Windows `launch.vbs`：循环等待 Agent 退出并 3 秒后重启，
+/// 覆盖崩溃、卡死自检退出等场景（Windows 没有 systemd/launchd 可用）。
+#[cfg(any(target_os = "windows", test))]
+fn render_windows_launch_vbs(
+    exe_path: &str,
+    server_url: &str,
+    server_id: &str,
+    agent_key: &str,
+    file_roots: &str,
+) -> String {
+    format!(
+        "Set WshShell = CreateObject(\"WScript.Shell\")\nSet WshEnv = WshShell.Environment(\"PROCESS\")\nIf \"{roots}\" <> \"\" Then WshEnv(\"API_MONITOR_FILE_ROOTS\") = \"{roots}\"\nDo\n    WshShell.Run \"\"\"{exe}\"\" -s \"\"{url}\"\" --id \"\"{id}\"\" -k \"\"{key}\"\" -b\", 0, True\n    WScript.Sleep 3000\nLoop\n",
+        roots = file_roots,
+        exe = exe_path,
+        url = server_url,
+        id = server_id,
+        key = agent_key,
+    )
+}
+
+/// 老版本安装的 `launch.vbs` 只启动一次 Agent，不会在退出后拉起。
+/// 新版本启动时若发现旁边存在旧脚本，就原地升级为循环守护脚本，
+/// 让已安装主机在升级后也能获得进程级自恢复（下次登录生效）。
+#[cfg(target_os = "windows")]
+fn ensure_windows_launch_supervisor(config: &Config) {
+    let Ok(exe_path) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe_path.parent() else {
+        return;
+    };
+    let vbs_path = dir.join("launch.vbs");
+    if !vbs_path.exists() {
+        return;
+    }
+    let file_roots = std::env::var("API_MONITOR_FILE_ROOTS").unwrap_or_default();
+    let content = render_windows_launch_vbs(
+        &exe_path.to_string_lossy(),
+        &config.server_url,
+        &config.server_id,
+        &config.agent_key,
+        &file_roots,
+    );
+    if let Ok(existing) = fs::read_to_string(&vbs_path) {
+        if existing.replace("\r\n", "\n") == content {
+            return;
+        }
+    }
+    let _ = fs::write(&vbs_path, content);
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_windows_launch_supervisor(_config: &Config) {}
 
 fn persist_runtime_config(config: &Config) {
     let Some(path) = agent_config_path() else {
@@ -3778,7 +3978,7 @@ fn handle_action(action: &str, cli: &CliArgs) -> Result<(), String> {
                 let vbs_path = exe_dir.join("launch.vbs");
 
                 let vbs_content = format!(
-                    "Set WshShell = CreateObject(\"WScript.Shell\")\nWshShell.Run \"\"\"{}\"\" -b\", 0, False\n",
+                    "Set WshShell = CreateObject(\"WScript.Shell\")\nDo\n    WshShell.Run \"\"\"{}\"\" -b\", 0, True\n    WScript.Sleep 3000\nLoop\n",
                     exe_path.display()
                 );
                 std::fs::write(&vbs_path, vbs_content)
@@ -4164,6 +4364,33 @@ mod tests {
 
     #[cfg(not(target_os = "windows"))]
     #[test]
+    fn unix_upgrade_script_installs_systemd_watchdog_dropin() {
+        let script = render_self_update_unix_script(
+            std::path::Path::new("/opt/api-monitor-agent/api-monitor-agent"),
+            "https://example.com/agent-linux-arm64",
+            "deadbeef",
+            "systemd",
+        );
+        assert!(script.contains("/etc/systemd/system/api-monitor-agent.service.d/10-watchdog.conf"));
+        assert!(script.contains("WatchdogSec=90"));
+        assert!(script.contains("Restart=always"));
+        assert!(script.contains("StartLimitIntervalSec=0"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn self_uninstall_removes_systemd_watchdog_dropin() {
+        let script = render_self_uninstall_script(
+            std::path::Path::new("/opt/api-monitor-agent"),
+            std::path::Path::new("/tmp/api-monitor-agent-uninstall-test.sh"),
+            1234,
+            SERVICE_KIND,
+        );
+        assert!(script.contains("rm -rf /etc/systemd/system/api-monitor-agent.service.d"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
     fn launchd_self_update_script_uses_launchctl() {
         let script = render_self_update_unix_script(
             std::path::Path::new("/opt/api-monitor-agent/api-monitor-agent"),
@@ -4200,6 +4427,19 @@ mod tests {
         assert!(bootout < remove_plist);
         assert!(remove_plist < remove_install);
         assert!(script.contains("/Library/LaunchDaemons/com.apimonitor.agent.plist"));
+    }
+
+    #[test]
+    fn windows_launch_vbs_restarts_agent_in_loop() {
+        let vbs = render_windows_launch_vbs(
+            r"C:\Program Files\APIMonitorAgent\api-monitor-agent.exe",
+            "https://panel.example.com",
+            "host-1",
+            "agent-key",
+            r"C:\data",
+        );
+        assert!(vbs.contains("Do\n    WshShell.Run \"\"\"C:\\Program Files\\APIMonitorAgent\\api-monitor-agent.exe\"\" -s \"\"https://panel.example.com\"\" --id \"\"host-1\"\" -k \"\"agent-key\"\" -b\", 0, True\n    WScript.Sleep 3000\nLoop"));
+        assert!(vbs.contains(r#"WshEnv("API_MONITOR_FILE_ROOTS") = "C:\data""#));
     }
 
     #[test]
