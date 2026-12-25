@@ -82,9 +82,8 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 	checkedAt := time.Now().Format(time.RFC3339)
 
 	// 只有「验证成功且列表拉取成功且列表非空」才用新结果覆盖 models/pricing；
-	// 验证失败、拉取失败或上游返回空列表时保留库中旧模型与旧定价——避免一次
-	// 瞬时故障或空响应把端点模型清空，进而让下次刷新把全部模型判成「新增」
-	// 并入停用名单，静默批量停用用户已启用的模型。
+	// 验证失败、拉取失败或上游返回空列表时保留库中旧模型与旧定价，避免一次
+	// 瞬时故障或空响应清空端点模型列表。
 	modelsJSON := "[]"
 	pricingJSON := "{}"
 	metadataJSON := "{}"
@@ -134,34 +133,28 @@ func (s *Service) verifyEndpoint(w http.ResponseWriter, r *http.Request, id stri
 		}
 	}
 
-	// 新增/刷新模型默认停用：拉取成功且新列表非空时，把不在旧 models 的新模型并入 disabled_models；
-	// 验证/拉取失败或保留旧列表时 disabled_models 不动。
-	writeDisabled := false
+	// 白名单模式：拉取成功且新列表非空时只更新 models，不修改已初始化的
+	// enabled_models；历史行按旧黑名单还原启用列表，空端点首次拿到目录则整体启用。
+	writeEnabled := false
+	enabledJSON := "[]"
 	disabledJSON := "[]"
 	if status == "valid" && listOK && len(modelsList) > 0 {
-		var oldModelsRaw, disabledRaw sql.NullString
-		if scanErr := db.QueryRowContext(ctx, "SELECT models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&oldModelsRaw, &disabledRaw); scanErr == nil {
-			oldList := []string{}
-			if oldModelsRaw.Valid && strings.TrimSpace(oldModelsRaw.String) != "" {
-				_ = json.Unmarshal([]byte(oldModelsRaw.String), &oldList)
-			}
-			curDisabled := []string{}
-			if disabledRaw.Valid && strings.TrimSpace(disabledRaw.String) != "" {
-				_ = json.Unmarshal([]byte(disabledRaw.String), &curDisabled)
-			}
-			disabledBytes, _ := json.Marshal(mergeNewModelDisabled(oldList, modelsList, curDisabled))
-			disabledJSON = string(disabledBytes)
-			writeDisabled = true
+		var oldModelsRaw, enabledRaw, disabledRaw sql.NullString
+		if scanErr := db.QueryRowContext(ctx, "SELECT models, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&oldModelsRaw, &enabledRaw, &disabledRaw); scanErr == nil {
+			whitelist := endpointWhitelistForRefresh(enabledRaw, oldModelsRaw, disabledRaw, modelsList)
+			enabledJSON = endpointWhitelistJSON(whitelist)
+			disabledJSON = endpointDisabledJSON(modelsList, whitelist)
+			writeEnabled = true
 		}
-		// 旧状态读取失败时保守不写 disabled_models（writeDisabled 保持 false）。
+		// 旧状态读取失败时保守不写白名单（writeEnabled 保持 false）。
 	}
 
-	if writeDisabled {
+	if writeEnabled {
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints
-			SET status = ?, models = ?, pricing = ?, model_metadata = ?, disabled_models = ?, last_checked = ?
+			SET status = ?, models = ?, pricing = ?, model_metadata = ?, enabled_models = ?, disabled_models = ?, last_checked = ?
 			WHERE id = ?`,
-			status, modelsJSON, pricingJSON, metadataJSON, disabledJSON, checkedAt, id)
+			status, modelsJSON, pricingJSON, metadataJSON, enabledJSON, disabledJSON, checkedAt, id)
 	} else {
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints

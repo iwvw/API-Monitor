@@ -100,6 +100,7 @@ func (s *Service) ensureCatalog(ctx context.Context) {
 		return
 	}
 	s.storeCatalog(models)
+	s.ensureModelWhitelist(ctx)
 }
 
 // storeCatalog 写入目录缓存（回源成功时调用）。

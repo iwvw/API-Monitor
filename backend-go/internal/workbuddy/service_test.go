@@ -81,6 +81,26 @@ func readLinkedModels(t *testing.T, s *Service) []string {
 	return out
 }
 
+func readLinkedEnabled(t *testing.T, s *Service) []string {
+	t.Helper()
+	db, err := s.open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var raw string
+	if err := db.QueryRowContext(context.Background(),
+		`SELECT COALESCE(enabled_models,'') FROM modelhub_endpoints WHERE id = ?`,
+		linkedEndpointID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	if raw != "" {
+		_ = json.Unmarshal([]byte(raw), &out)
+	}
+	return out
+}
+
 // 模型开关必须写穿到网关端点的 disabled_models —— 网关是按那一列拦请求的，
 // 只改插件自己的设置不会让网关停止把停用模型路由过来。
 func TestModelToggleWritesThroughToGatewayEndpoint(t *testing.T) {
@@ -105,13 +125,15 @@ func TestModelToggleWritesThroughToGatewayEndpoint(t *testing.T) {
 	if got := readLinkedDisabled(t, s); len(got) != 1 || got[0] != "hy3" {
 		t.Fatalf("停用模型未同步到网关端点 disabled_models: %v", got)
 	}
-	// models 列必须同时收敛为启用项：否则首次加载端点会显示全量目录，
-	// 要等一次上游刷新才被纠正（见 refreshAllModels 用上游 /v1/models 覆盖该列）。
-	if got := readLinkedModels(t, s); len(got) != 1 || got[0] != "glm-5.2" {
-		t.Fatalf("停用后网关端点 models 应只剩启用项: %v", got)
+	// models 列保存上游完整目录；enabled_models 记录启用白名单，disabled_models 为镜像。
+	if got := readLinkedModels(t, s); len(got) != 2 {
+		t.Fatalf("停用后网关端点 models 应保留完整目录: %v", got)
+	}
+	if got := readLinkedEnabled(t, s); len(got) != 1 || got[0] != "glm-5.2" {
+		t.Fatalf("停用后网关端点 enabled_models 应只剩启用项: %v", got)
 	}
 
-	// 重新启用后，两端都应清空。
+	// 重新启用后，停用名单应清空，启用白名单恢复两项。
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost,
 		"/api/workbuddy/models/toggle/hy3", strings.NewReader(`{"enabled":true}`))
@@ -127,6 +149,9 @@ func TestModelToggleWritesThroughToGatewayEndpoint(t *testing.T) {
 	}
 	if got := readLinkedModels(t, s); len(got) != 2 {
 		t.Fatalf("启用后网关端点 models 应恢复两项: %v", got)
+	}
+	if got := readLinkedEnabled(t, s); len(got) != 2 {
+		t.Fatalf("启用后网关端点 enabled_models 应恢复两项: %v", got)
 	}
 }
 
@@ -148,8 +173,8 @@ func TestBatchToggleWritesThrough(t *testing.T) {
 	}
 }
 
-// 启动对账：历史端点行的 models 列停在接入时的全量目录，ReconcileLinkedEndpoint
-// 必须按当前启用名单收敛它（否则首次加载仍会显示已停用模型）。
+// 启动对账：目录缓存已就绪时，按当前启用白名单对账端点 enabled_models，
+// 完整目录 models 保持不动。
 func TestReconcileLinkedEndpointShrinksModelsColumn(t *testing.T) {
 	s := newTestService(t)
 	seedLinkedEndpoint(t, s)
@@ -181,8 +206,11 @@ func TestReconcileLinkedEndpointShrinksModelsColumn(t *testing.T) {
 	// SaveSettings 已写穿过一次，这里再显式对账验证幂等。
 	s.ReconcileLinkedEndpoint(context.Background())
 
-	if got := readLinkedModels(t, s); len(got) != 1 || got[0] != "glm-5.2" {
-		t.Fatalf("对账后 models 列应只剩启用项: %v", got)
+	if got := readLinkedModels(t, s); len(got) != 2 {
+		t.Fatalf("对账后 models 列应保留完整目录: %v", got)
+	}
+	if got := readLinkedEnabled(t, s); len(got) != 1 || got[0] != "glm-5.2" {
+		t.Fatalf("对账后 enabled_models 应只剩启用项: %v", got)
 	}
 }
 

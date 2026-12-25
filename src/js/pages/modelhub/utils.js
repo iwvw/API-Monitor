@@ -232,15 +232,36 @@ export function parseProxyEntry(raw) {
   return { label, full: value, host, ip };
 }
 
-export function activeModelIdsForEndpoint(endpoint) {
+export function enabledModelIdsForEndpoint(endpoint) {
+  const rawModels = Array.isArray(endpoint?.models) ? endpoint.models : [];
+  const models = rawModels
+    .map(model => (typeof model === 'string' ? model.trim() : (model?.id || '').trim()))
+    .filter(Boolean);
+  if (Array.isArray(endpoint?.enabledModels)) {
+    const enabledSet = new Set(endpoint.enabledModels);
+    if (models.length > 0) return models.filter(id => enabledSet.has(id));
+    return Array.from(new Set(endpoint.enabledModels.map(id => String(id || '').trim()).filter(Boolean)));
+  }
   const disabled = Array.isArray(endpoint?.disabledModels) ? endpoint.disabledModels : [];
-  return Array.from(
-    new Set(
-      (Array.isArray(endpoint?.models) ? endpoint.models : [])
-        .map(model => (typeof model === 'string' ? model.trim() : (model?.id || '').trim()))
-        .filter(id => id && !disabled.includes(id))
-    )
-  );
+  return models.filter(id => !disabled.includes(id));
+}
+
+export function activeModelIdsForEndpoint(endpoint) {
+  return Array.from(new Set(enabledModelIdsForEndpoint(endpoint)));
+}
+
+export function disabledModelIdsForEndpoint(endpoint) {
+  const rawModels = Array.isArray(endpoint?.models) ? endpoint.models : [];
+  const models = rawModels
+    .map(model => (typeof model === 'string' ? model.trim() : (model?.id || '').trim()))
+    .filter(Boolean);
+  if (Array.isArray(endpoint?.enabledModels)) {
+    const enabledSet = new Set(endpoint.enabledModels);
+    if (models.length > 0) return models.filter(id => !enabledSet.has(id));
+    return [];
+  }
+  const disabled = Array.isArray(endpoint?.disabledModels) ? endpoint.disabledModels : [];
+  return Array.from(new Set(disabled));
 }
 
 // 按请求结果给 pill 上色：先看状态码（失败语义优先），成功再看总耗时。

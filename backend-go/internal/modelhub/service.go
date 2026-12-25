@@ -264,6 +264,7 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 			api_key TEXT NOT NULL,
 			headers TEXT,
 			disabled_models TEXT,
+			enabled_models TEXT,
 			proxy_pool TEXT,
 			proxy_batches TEXT,
 			auto_switch INTEGER DEFAULT 0,
@@ -466,6 +467,12 @@ func ensureSchema(ctx context.Context, db *sql.DB) error {
 	if err := ensureSQLiteColumn(ctx, db, "modelhub_endpoints", "disabled_models", "TEXT"); err != nil {
 		return err
 	}
+	if err := ensureSQLiteColumn(ctx, db, "modelhub_endpoints", "enabled_models", "TEXT"); err != nil {
+		return err
+	}
+	if err := backfillEndpointEnabledModels(ctx, db); err != nil {
+		return fmt.Errorf("modelhub backfill enabled_models: %w", err)
+	}
 	if err := ensureSQLiteColumn(ctx, db, "modelhub_endpoints", "proxy_pool", "TEXT"); err != nil {
 		return err
 	}
@@ -597,9 +604,9 @@ func ensureSQLiteColumn(ctx context.Context, db *sql.DB, table, column, definiti
 }
 
 // resolveEndpointModel 返回请求模型在该端点上实际使用的内部模型名，ok 表示该
-// 端点当前可路由此请求。多个内部模型映射到同一外部名时优先返回未被
-// disabled_models 禁用的别名，避免随机命中被禁用映射导致端点被整体过滤；
-// 命中映射但全部被禁用时不可路由；无映射命中时按请求名本身判定禁用。
+// 端点当前可路由此请求。多个内部模型映射到同一外部名时优先返回在启用白名单
+// 内的别名，避免随机命中被停用映射导致端点被整体过滤；命中映射但全部被停用时
+// 不可路由；无映射命中时按请求名本身判定白名单。
 func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id string) {
 	var req struct {
 		Name                      string        `json:"name"`
@@ -834,8 +841,8 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 		modelsList := []string{}
 		pricing := PricingMap{}
 		metadata := ModelMetadataMap{}
-		var currentModelsRaw, currentPricingRaw, currentMetadataRaw sql.NullString
-		if err := db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&currentModelsRaw, &currentPricingRaw, &currentMetadataRaw); err == nil {
+		var currentModelsRaw, currentPricingRaw, currentMetadataRaw, currentEnabledRaw, currentDisabledRaw sql.NullString
+		if err := db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&currentModelsRaw, &currentPricingRaw, &currentMetadataRaw, &currentEnabledRaw, &currentDisabledRaw); err == nil {
 			if currentModelsRaw.Valid && currentModelsRaw.String != "" {
 				_ = json.Unmarshal([]byte(currentModelsRaw.String), &modelsList)
 			}
@@ -846,6 +853,8 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 				_ = json.Unmarshal([]byte(currentMetadataRaw.String), &metadata)
 			}
 		}
+		// 刷新不改已初始化的白名单；历史行按旧启用列表迁移，新模型默认停用。
+		whitelist := endpointWhitelistForRefresh(currentEnabledRaw, currentModelsRaw, currentDisabledRaw, modelsList)
 
 		verifyHeaders := []HeaderItem(nil)
 		if req.Headers != nil {
@@ -911,9 +920,9 @@ func (s *Service) updateEndpoint(w http.ResponseWriter, r *http.Request, id stri
 
 		_, err = db.ExecContext(ctx, `
 			UPDATE modelhub_endpoints
-			SET name = ?, base_url = ?, models_url = ?, api_key = ?, api_keys = ?, headers = ?, proxy_pool = ?, proxy_batches = ?, auto_switch = ?, proxy_enabled = ?, force_proxy = ?, rate_limit_retry_enabled = ?, rate_limit_retry_wait_seconds = ?, protocol = ?, status = ?, models = ?, pricing = ?, model_metadata = ?, last_checked = ?, proxy_pool_id = ?, key_retry_rounds = ?, upstream_type = ?, key_strategy = ?, key_cooldown_seconds = ?
+			SET name = ?, base_url = ?, models_url = ?, api_key = ?, api_keys = ?, headers = ?, proxy_pool = ?, proxy_batches = ?, auto_switch = ?, proxy_enabled = ?, force_proxy = ?, rate_limit_retry_enabled = ?, rate_limit_retry_wait_seconds = ?, protocol = ?, status = ?, models = ?, enabled_models = ?, disabled_models = ?, pricing = ?, model_metadata = ?, last_checked = ?, proxy_pool_id = ?, key_retry_rounds = ?, upstream_type = ?, key_strategy = ?, key_cooldown_seconds = ?
 			WHERE id = ?`,
-			targetName, targetBaseURL, targetModelsURL, encryptedKey, string(apiKeysJSON), string(headersJSON), string(proxyJSON), string(batchesJSON), autoSwitchInt, proxyEnabledInt, forceProxyInt, rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, string(modelsJSON), string(pricingJSON), string(metadataJSON), lastChecked, proxyPoolID, targetKeyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds, id)
+			targetName, targetBaseURL, targetModelsURL, encryptedKey, string(apiKeysJSON), string(headersJSON), string(proxyJSON), string(batchesJSON), autoSwitchInt, proxyEnabledInt, forceProxyInt, rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, string(modelsJSON), endpointWhitelistJSON(whitelist), endpointDisabledJSON(modelsList, whitelist), string(pricingJSON), string(metadataJSON), lastChecked, proxyPoolID, targetKeyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds, id)
 		if err != nil {
 			response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return

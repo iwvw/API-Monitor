@@ -37,6 +37,7 @@ import (
 	"github.com/iwvw/api-monitor/backend-go/internal/accountpick"
 	"github.com/iwvw/api-monitor/backend-go/internal/config"
 	"github.com/iwvw/api-monitor/backend-go/internal/database"
+	"github.com/iwvw/api-monitor/backend-go/internal/modelwhitelist"
 	"github.com/iwvw/api-monitor/backend-go/internal/timeutil"
 )
 
@@ -54,8 +55,11 @@ type Settings struct {
 	ModelPrefix string `json:"modelPrefix,omitempty"`
 	// ProxyPoolID 引用独立代理池插件的池；为空表示直连。
 	ProxyPoolID string `json:"proxyPoolId,omitempty"`
-	// DisabledModels 被停用的模型（对外名，含前缀）。
+	// DisabledModels 是旧黑名单字段，保留兼容；启停判定以 EnabledModels 为准。
 	DisabledModels []string `json:"disabledModels"`
+	// EnabledModels 是模型启用白名单（对外名，含前缀）。nil 表示尚未初始化，
+	// 首次拿到目录时生成并持久化；空数组表示全部停用。
+	EnabledModels []string `json:"enabledModels"`
 	// AccountStrategy 是多账号选号策略：first（默认）/ round-robin。
 	AccountStrategy string `json:"accountStrategy"`
 	// FreeOnly 是「启用免费」模式开关的持久化偏好：开启时前端只显示免费池模型，
@@ -211,6 +215,9 @@ func (s *Service) loadSettings(ctx context.Context, db *sql.DB) {
 	if cfg.DisabledModels == nil {
 		cfg.DisabledModels = []string{}
 	}
+	if cfg.EnabledModels != nil {
+		cfg.EnabledModels = modelwhitelist.Normalize(cfg.EnabledModels)
+	}
 	cfg.AccountStrategy = normalizeStrategy(cfg.AccountStrategy)
 	s.mu.Lock()
 	s.settings = cfg
@@ -223,6 +230,9 @@ func (s *Service) Settings() Settings {
 	defer s.mu.RUnlock()
 	out := s.settings
 	out.DisabledModels = append([]string(nil), s.settings.DisabledModels...)
+	if s.settings.EnabledModels != nil {
+		out.EnabledModels = append([]string{}, s.settings.EnabledModels...)
+	}
 	out.Accounts = append([]Account(nil), s.settings.Accounts...)
 	return out
 }
@@ -247,17 +257,27 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	next.AccountStrategy = normalizeStrategy(next.AccountStrategy)
 	s.mu.RLock()
 	oldPrefix := s.settings.ModelPrefix
+	currentEnabled := s.settings.EnabledModels
 	s.mu.RUnlock()
+	if next.EnabledModels == nil && currentEnabled != nil {
+		next.EnabledModels = append([]string{}, currentEnabled...)
+	}
+	if next.EnabledModels != nil {
+		next.EnabledModels = modelwhitelist.Normalize(next.EnabledModels)
+	}
 	if next.ModelPrefix != oldPrefix {
 		next.DisabledModels = remapNamespaceList(next.DisabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix)
+		if next.EnabledModels != nil {
+			next.EnabledModels = modelwhitelist.Normalize(remapNamespaceList(next.EnabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix))
+		}
 	}
+	next.DisabledModels = dedupeSorted(next.DisabledModels)
 
 	db, err := s.open(ctx)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
-	next.DisabledModels = dedupeSorted(next.DisabledModels)
 	data, _ := json.Marshal(next)
 	if _, err := db.ExecContext(ctx, `
 		INSERT INTO cline_settings (id, data) VALUES (1, ?)
@@ -534,6 +554,7 @@ func (s *Service) handleSettings(w http.ResponseWriter, r *http.Request) {
 		current := s.Settings()
 		body.Accounts = current.Accounts
 		body.DisabledModels = current.DisabledModels
+		body.EnabledModels = current.EnabledModels
 		if err := s.SaveSettings(r.Context(), body); err != nil {
 			responseJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
 			return
@@ -559,6 +580,7 @@ func (s *Service) publicSettings() map[string]interface{} {
 		"modelPrefix":     st.ModelPrefix,
 		"proxyPoolId":     st.ProxyPoolID,
 		"disabledModels":  st.DisabledModels,
+		"enabledModels":   st.EnabledModels,
 		"accountStrategy": normalizeStrategy(st.AccountStrategy),
 		"freeOnly":        st.FreeOnly,
 		"accounts":        views,

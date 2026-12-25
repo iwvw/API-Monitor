@@ -1,11 +1,37 @@
 import { describe, expect, it } from 'vitest';
 import {
   MIN_GENERATION_MS,
+  activeModelIdsForEndpoint,
+  disabledModelIdsForEndpoint,
   formatCompact,
   formatTokensAxis,
   logOutputSpeedText,
   resolveAxisTicks,
 } from './utils.js';
+
+describe('模型白名单工具函数', () => {
+  it('enabledModels 存在时只把白名单内且仍在目录中的模型算作启用', () => {
+    const endpoint = {
+      models: [{ id: 'a' }, { id: 'b' }, { id: 'c' }],
+      enabledModels: ['a', 'missing'],
+      disabledModels: [],
+    };
+    expect(activeModelIdsForEndpoint(endpoint)).toEqual(['a']);
+    expect(disabledModelIdsForEndpoint(endpoint)).toEqual(['b', 'c']);
+  });
+
+  it('enabledModels 为空数组表示全部停用', () => {
+    const endpoint = { models: ['a', 'b'], enabledModels: [], disabledModels: [] };
+    expect(activeModelIdsForEndpoint(endpoint)).toEqual([]);
+    expect(disabledModelIdsForEndpoint(endpoint)).toEqual(['a', 'b']);
+  });
+
+  it('历史数据缺少 enabledModels 时回退 disabledModels 黑名单语义', () => {
+    const endpoint = { models: ['a', 'b', 'c'], disabledModels: ['b', 'b'] };
+    expect(activeModelIdsForEndpoint(endpoint)).toEqual(['a', 'c']);
+    expect(disabledModelIdsForEndpoint(endpoint)).toEqual(['b']);
+  });
+});
 
 describe('resolveAxisTicks', () => {
   it('词元轴刻度落在 1/2/5×10^k 上,标签互不相同', () => {

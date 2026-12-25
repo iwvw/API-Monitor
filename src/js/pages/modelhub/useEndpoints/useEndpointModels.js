@@ -1,6 +1,28 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { toast } from '../../../modules/toast.js';
-import { getAuthHeaders } from '../utils.js';
+import { getAuthHeaders, disabledModelIdsForEndpoint } from '../utils.js';
+
+function enabledIdsForEndpoint(endpoint) {
+  if (Array.isArray(endpoint?.enabledModels)) return endpoint.enabledModels;
+  const models = (Array.isArray(endpoint?.models) ? endpoint.models : [])
+    .map(model => (typeof model === 'string' ? model.trim() : (model?.id || '').trim()))
+    .filter(Boolean);
+  const disabled = Array.isArray(endpoint?.disabledModels) ? endpoint.disabledModels : [];
+  return models.filter(id => !disabled.includes(id));
+}
+
+function withEnabledModels(endpoint, enabledIds) {
+  const enabledModels = Array.from(new Set(enabledIds));
+  const enabledSet = new Set(enabledModels);
+  const models = (Array.isArray(endpoint?.models) ? endpoint.models : [])
+    .map(model => (typeof model === 'string' ? model.trim() : (model?.id || '').trim()))
+    .filter(Boolean);
+  return {
+    ...endpoint,
+    enabledModels,
+    disabledModels: models.filter(id => !enabledSet.has(id)),
+  };
+}
 
 export function useEndpointModels({ setEndpoints }) {
   const [allModels, setAllModels] = useState([]);
@@ -45,23 +67,12 @@ export function useEndpointModels({ setEndpoints }) {
     if (modelSwitchLoadingRef.current[key]) return;
     modelSwitchLoadingRef.current[key] = true;
     setModelSwitchLoading(prev => ({ ...prev, [key]: true }));
+    const prevEnabled = enabledIdsForEndpoint(endpoint);
     const prevDisabled = Array.isArray(endpoint.disabledModels) ? endpoint.disabledModels : [];
     // 乐观更新：立即切换开关状态，无需等待后端往返。
     setEndpoints(prev =>
       prev.map(e =>
-        e.id === endpoint.id
-          ? {
-              ...e,
-              disabledModels: enabled
-                ? (Array.isArray(e.disabledModels) ? e.disabledModels : []).filter(id => id !== modelId)
-                : [
-                    ...(Array.isArray(e.disabledModels) ? e.disabledModels : []).filter(
-                      id => id !== modelId
-                    ),
-                    modelId,
-                  ],
-            }
-          : e
+        e.id === endpoint.id ? withEnabledModels(e, enabled ? [...enabledIdsForEndpoint(e), modelId] : enabledIdsForEndpoint(e).filter(id => id !== modelId)) : e
       )
     );
     try {
@@ -75,7 +86,17 @@ export function useEndpointModels({ setEndpoints }) {
       setEndpoints(prev =>
         prev.map(e =>
           e.id === endpoint.id
-            ? { ...e, disabledModels: Array.isArray(data.disabledModels) ? data.disabledModels : [] }
+            ? {
+                ...withEnabledModels(
+                  e,
+                  Array.isArray(data.enabledModels)
+                    ? data.enabledModels
+                    : enabled
+                      ? [...enabledIdsForEndpoint(e), modelId]
+                      : enabledIdsForEndpoint(e).filter(id => id !== modelId)
+                ),
+                ...(Array.isArray(data.disabledModels) ? { disabledModels: data.disabledModels } : {}),
+              }
             : e
         )
       );
@@ -83,7 +104,11 @@ export function useEndpointModels({ setEndpoints }) {
       if (!skipReload) await loadAllModels(true);
     } catch (error) {
       setEndpoints(prev =>
-        prev.map(e => (e.id === endpoint.id ? { ...e, disabledModels: prevDisabled } : e))
+        prev.map(e =>
+          e.id === endpoint.id
+            ? { ...e, enabledModels: prevEnabled, disabledModels: prevDisabled }
+            : e
+        )
       );
       toast.error(`更新模型状态失败: ${error.message}`);
     } finally {
@@ -93,6 +118,7 @@ export function useEndpointModels({ setEndpoints }) {
   };
 
   const modelEnabledForEndpoint = (endpoint, modelId) => {
+    if (Array.isArray(endpoint?.enabledModels)) return endpoint.enabledModels.includes(modelId);
     const disabled = Array.isArray(endpoint?.disabledModels) ? endpoint.disabledModels : [];
     return !disabled.includes(modelId);
   };
@@ -117,7 +143,17 @@ export function useEndpointModels({ setEndpoints }) {
       setEndpoints(prev =>
         prev.map(e =>
           e.id === endpoint.id
-            ? { ...e, disabledModels: Array.isArray(data.disabledModels) ? data.disabledModels : [] }
+            ? {
+                ...withEnabledModels(
+                  e,
+                  Array.isArray(data.enabledModels)
+                    ? data.enabledModels
+                    : enabled
+                      ? [...enabledIdsForEndpoint(e), ...ids]
+                      : enabledIdsForEndpoint(e).filter(id => !ids.includes(id))
+                ),
+                ...(Array.isArray(data.disabledModels) ? { disabledModels: data.disabledModels } : {}),
+              }
             : e
         )
       );
@@ -151,17 +187,20 @@ export function useEndpointModels({ setEndpoints }) {
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.success) throw new Error(data.error || '保存失败');
       setEndpoints(prev =>
-        prev.map(e =>
-          e.id === endpoint.id
-            ? {
-                ...e,
-                models: Array.isArray(data.models) ? data.models : e.models,
-                disabledModels: Array.isArray(data.disabledModels)
-                  ? data.disabledModels
-                  : e.disabledModels,
-              }
-            : e
-        )
+        prev.map(e => {
+          if (e.id !== endpoint.id) return e;
+          const nextModels = Array.isArray(data.models) ? data.models : e.models;
+          return {
+            ...withEnabledModels(
+              { ...e, models: nextModels },
+              Array.isArray(data.enabledModels)
+                ? data.enabledModels
+                : enabledIdsForEndpoint(e)
+            ),
+            models: nextModels,
+            ...(Array.isArray(data.disabledModels) ? { disabledModels: data.disabledModels } : {}),
+          };
+        })
       );
       await loadAllModels(true);
       toast.success(
@@ -203,7 +242,7 @@ export function useEndpointModels({ setEndpoints }) {
   // 批量启用被停用的模型（与「关闭检测失败的模型」拆分为两个明确动作）。
   const batchEnableDisabledModels = async endpoint => {
     if (modelBatchActionLoading) return;
-    const disabled = Array.isArray(endpoint.disabledModels) ? endpoint.disabledModels : [];
+    const disabled = disabledModelIdsForEndpoint(endpoint);
     if (disabled.length === 0) return;
     await batchToggleEndpointModels(endpoint, disabled, true, `已启用 ${disabled.length} 个被停用的模型`);
   };

@@ -45,8 +45,11 @@ type Settings struct {
 	ModelPrefix string `json:"modelPrefix,omitempty"`
 	// ProxyPoolID 引用独立代理池插件的池；为空表示直连。
 	ProxyPoolID string `json:"proxyPoolId,omitempty"`
-	// DisabledModels 被停用的模型（对外名，含前缀）。
+	// DisabledModels 是旧黑名单字段，保留兼容；启停判定以 EnabledModels 为准。
 	DisabledModels []string `json:"disabledModels"`
+	// EnabledModels 是模型启用白名单（对外名，含前缀）。nil 表示存量/新装尚未初始化，
+	// 首次拿到目录时按“当前目录 - DisabledModels”生成并持久化；空数组表示全部停用。
+	EnabledModels []string `json:"enabledModels"`
 	// AutoCheckin 每日自动签到（按 AutoCheckinTimes 执行，领取每日 100 Credits）。
 	// 指针语义：nil 视为开启（缺省开启），显式 false 才关闭。
 	AutoCheckin *bool `json:"autoCheckin,omitempty"`
@@ -334,6 +337,9 @@ func (s *Service) loadSettings(ctx context.Context, db *sql.DB) {
 	// 迁移：模型对外 id 由上游短 key 改为官方模型名后，旧停用名单里的短 key
 	// 会与新目录对不上，导致用户已停用的模型「复活」。这里按官方名归一化。
 	cfg.DisabledModels = migrateDisabledModels(cfg.DisabledModels, cfg.ModelPrefix)
+	if cfg.EnabledModels != nil {
+		cfg.EnabledModels = normalizeEnabledModels(cfg.EnabledModels)
+	}
 	cfg.AccountStrategy = normalizeStrategy(cfg.AccountStrategy)
 	cfg.AutoCheckinTimes = normalizeCheckinTimes(cfg.AutoCheckinTimes)
 	s.mu.Lock()
@@ -348,6 +354,9 @@ func (s *Service) Settings() Settings {
 	defer s.mu.RUnlock()
 	out := s.settings
 	out.DisabledModels = append([]string(nil), s.settings.DisabledModels...)
+	if s.settings.EnabledModels != nil {
+		out.EnabledModels = append([]string{}, s.settings.EnabledModels...)
+	}
 	out.Accounts = append([]Account(nil), s.settings.Accounts...)
 	return out
 }
@@ -375,11 +384,21 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	next.AutoCheckinTimes = normalizeCheckinTimes(next.AutoCheckinTimes)
 	s.mu.RLock()
 	oldPrefix := s.settings.ModelPrefix
+	currentEnabled := s.settings.EnabledModels
 	s.mu.RUnlock()
+	if next.EnabledModels == nil && currentEnabled != nil {
+		next.EnabledModels = append([]string{}, currentEnabled...)
+	}
+	if next.EnabledModels != nil {
+		next.EnabledModels = normalizeEnabledModels(next.EnabledModels)
+	}
 	// 先归一化前缀命名空间（旧名单可能挂在旧前缀下），再把旧的上游短 key 写法
 	// 迁移为官方模型名（幂等）。顺序不能反：反了会因前缀不匹配跳过迁移。
 	if next.ModelPrefix != oldPrefix {
 		next.DisabledModels = remapNamespaceList(next.DisabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix)
+		if next.EnabledModels != nil {
+			next.EnabledModels = normalizeEnabledModels(remapNamespaceList(next.EnabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix))
+		}
 	}
 	next.DisabledModels = migrateDisabledModels(next.DisabledModels, next.ModelPrefix)
 
@@ -692,6 +711,7 @@ func (s *Service) handleSettings(w http.ResponseWriter, r *http.Request) {
 		current := s.Settings()
 		body.Accounts = current.Accounts
 		body.DisabledModels = current.DisabledModels
+		body.EnabledModels = current.EnabledModels
 		if err := s.SaveSettings(r.Context(), body); err != nil {
 			responseJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
 			return
@@ -714,6 +734,7 @@ func (s *Service) publicSettings(ctx context.Context) map[string]interface{} {
 		"modelPrefix":              st.ModelPrefix,
 		"proxyPoolId":              st.ProxyPoolID,
 		"disabledModels":           st.DisabledModels,
+		"enabledModels":            st.EnabledModels,
 		"autoCheckin":              st.autoCheckinEnabled(),
 		"autoCheckinTimes":         st.checkinTimes(),
 		"autoRefreshToken":         st.autoRefreshEnabled(),

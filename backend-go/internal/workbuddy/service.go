@@ -40,8 +40,11 @@ type Settings struct {
 	ModelPrefix string `json:"modelPrefix,omitempty"`
 	// ProxyPoolID 引用独立代理池插件的池；为空表示直连。
 	ProxyPoolID string `json:"proxyPoolId,omitempty"`
-	// DisabledModels 被停用的模型（不在 /v1/models 对外提供）。
+	// DisabledModels 是旧黑名单字段，保留兼容；启停判定以 EnabledModels 为准。
 	DisabledModels []string `json:"disabledModels"`
+	// EnabledModels 是模型启用白名单（对外名，含前缀）。nil 表示尚未初始化，
+	// 首次拿到目录时生成并持久化；空数组表示全部停用。
+	EnabledModels []string `json:"enabledModels"`
 	// AutoCheckin 每日自动签到开关（站点时区 9 点与 21 点各一次，含连登管家）。
 	// 指针语义：nil 视为开启（缺省开启），显式 false 才关闭——与 lobsterai 一致。
 	AutoCheckin *bool `json:"autoCheckin,omitempty"`
@@ -372,6 +375,9 @@ func (s *Service) loadSettings(ctx context.Context, db *sql.DB) {
 	if cfg.DisabledModels == nil {
 		cfg.DisabledModels = []string{}
 	}
+	if cfg.EnabledModels != nil {
+		cfg.EnabledModels = normalizeEnabledModels(cfg.EnabledModels)
+	}
 	if cfg.Accounts == nil {
 		cfg.Accounts = []Account{}
 	}
@@ -388,6 +394,9 @@ func (s *Service) Settings() Settings {
 	defer s.mu.RUnlock()
 	out := s.settings
 	out.DisabledModels = append([]string(nil), s.settings.DisabledModels...)
+	if s.settings.EnabledModels != nil {
+		out.EnabledModels = append([]string{}, s.settings.EnabledModels...)
+	}
 	out.Accounts = append([]Account(nil), s.settings.Accounts...)
 	return out
 }
@@ -411,12 +420,22 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	next.DisabledStrategies = normalizeStrategyList(next.DisabledStrategies)
 	s.mu.RLock()
 	oldPrefix := s.settings.ModelPrefix
+	currentEnabled := s.settings.EnabledModels
 	s.mu.RUnlock()
+	if next.EnabledModels == nil && currentEnabled != nil {
+		next.EnabledModels = append([]string{}, currentEnabled...)
+	}
+	if next.EnabledModels != nil {
+		next.EnabledModels = normalizeEnabledModels(next.EnabledModels)
+	}
 	prefixChanged := next.ModelPrefix != oldPrefix
 	if prefixChanged {
 		// 同时试旧前缀与新前缀，兼容「提交旧命名空间名单」与「提交新命名空间名单」两种输入。
 		prevPrefix := oldPrefix
 		next.DisabledModels = remapNamespaceList(next.DisabledModels, next.ModelPrefix, prevPrefix, next.ModelPrefix)
+		if next.EnabledModels != nil {
+			next.EnabledModels = normalizeEnabledModels(remapNamespaceList(next.EnabledModels, next.ModelPrefix, prevPrefix, next.ModelPrefix))
+		}
 	}
 
 	db, err := s.open(ctx)
@@ -788,6 +807,7 @@ func (s *Service) handleSettings(w http.ResponseWriter, r *http.Request) {
 		current := s.Settings()
 		body.Accounts = current.Accounts
 		body.DisabledModels = current.DisabledModels
+		body.EnabledModels = current.EnabledModels
 		// 旧前端不认识 compressUpstream，整对象 PUT 时该字段缺失（nil）。
 		// nil 的语义是「缺省开启」，直接写回会把用户显式关闭的开关悄悄打开，
 		// 故仅在请求里确实带了该字段时才覆盖。
@@ -820,6 +840,7 @@ func (s *Service) publicSettings() map[string]interface{} {
 		"modelPrefix":      st.ModelPrefix,
 		"proxyPoolId":      st.ProxyPoolID,
 		"disabledModels":   st.DisabledModels,
+		"enabledModels":    st.EnabledModels,
 		"autoCheckin":      st.autoCheckinEnabled(),
 		"autoActivity":     st.autoActivityEnabled(),
 		"accountStrategy":  normalizeStrategy(st.AccountStrategy),

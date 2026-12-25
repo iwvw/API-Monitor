@@ -33,7 +33,7 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 	}
 	defer db.Close()
 
-	rows, err := db.QueryContext(ctx, "SELECT name, enabled, status, models, disabled_models, model_mappings, model_metadata FROM modelhub_endpoints WHERE enabled = 1")
+	rows, err := db.QueryContext(ctx, "SELECT name, enabled, status, models, enabled_models, disabled_models, model_mappings, model_metadata FROM modelhub_endpoints WHERE enabled = 1")
 	if err != nil {
 		return nil, err
 	}
@@ -43,15 +43,16 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 	for rows.Next() {
 		var name, status, modelsRaw string
 		var enabledInt int
-		var disabledRaw, mappingsRaw, metadataRaw sql.NullString
-		if err := rows.Scan(&name, &enabledInt, &status, &modelsRaw, &disabledRaw, &mappingsRaw, &metadataRaw); err == nil {
+		var enabledRaw, disabledRaw, mappingsRaw, metadataRaw sql.NullString
+		if err := rows.Scan(&name, &enabledInt, &status, &modelsRaw, &enabledRaw, &disabledRaw, &mappingsRaw, &metadataRaw); err == nil {
 			var models []string
 			if modelsRaw != "" {
 				_ = json.Unmarshal([]byte(modelsRaw), &models)
 			}
-			disabled := []string{}
-			if disabledRaw.Valid && disabledRaw.String != "" {
-				_ = json.Unmarshal([]byte(disabledRaw.String), &disabled)
+			enabledModels := endpointWhitelist(models, enabledRaw, disabledRaw)
+			enabledSet := make(map[string]bool, len(enabledModels))
+			for _, m := range enabledModels {
+				enabledSet[m] = true
 			}
 			mappings := map[string]string{}
 			if mappingsRaw.Valid && mappingsRaw.String != "" {
@@ -62,7 +63,7 @@ func (s *Service) GetModelsList(ctx context.Context, anonymizeOwner bool) ([]map
 				_ = json.Unmarshal([]byte(metadataRaw.String), &metadata)
 			}
 			for _, mID := range models {
-				if isModelDisabled(disabled, mID) {
+				if !enabledSet[mID] {
 					continue
 				}
 				// 对外名称：存在映射时使用别名。

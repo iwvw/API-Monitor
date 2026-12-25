@@ -13,16 +13,21 @@ type HeaderItem struct {
 }
 
 type Endpoint struct {
-	ID             string       `json:"id"`
-	Name           string       `json:"name"`
-	BaseURL        string       `json:"baseUrl"`
-	APIKey         string       `json:"apiKey"`
-	APIKeys        []string     `json:"apiKeys,omitempty"`
-	Notes          string       `json:"notes"`
-	Status         string       `json:"status"`
-	Enabled        bool         `json:"enabled"`
-	Models         []string     `json:"models"`
-	Headers        []HeaderItem `json:"headers,omitempty"`
+	ID      string       `json:"id"`
+	Name    string       `json:"name"`
+	BaseURL string       `json:"baseUrl"`
+	APIKey  string       `json:"apiKey"`
+	APIKeys []string     `json:"apiKeys,omitempty"`
+	Notes   string       `json:"notes"`
+	Status  string       `json:"status"`
+	Enabled bool         `json:"enabled"`
+	Models  []string     `json:"models"`
+	Headers []HeaderItem `json:"headers,omitempty"`
+	// EnabledModels 是模型白名单（唯一准入集合）；上游目录新增模型不会自动加入。
+	// nil 仅表示尚未初始化白名单的兼容结构，持久化后始终为数组（空数组 = 全部停用）。
+	EnabledModels []string `json:"enabledModels"`
+	// DisabledModels 是旧黑名单字段，保留用于兼容旧前端/导出；
+	// 持久化以 EnabledModels 为准，读取时由 models - enabledModels 推导。
 	DisabledModels []string     `json:"disabledModels,omitempty"`
 	ProxyPool      []string     `json:"proxyPool,omitempty"`
 	ProxyBatches   []ProxyBatch `json:"proxyBatches,omitempty"`

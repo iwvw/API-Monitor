@@ -74,8 +74,8 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	if upstreamType == upstreamTypeVertex {
 		// Vertex AI 不提供模型列表端点，models 全部来自手动添加：刷新时
 		// 保留现有列表（不覆盖），仅更新 last_checked。
-		var modelsRaw, pricingRaw, metadataRaw sql.NullString
-		_ = db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &pricingRaw, &metadataRaw)
+		var modelsRaw, pricingRaw, metadataRaw, enabledRaw, disabledRaw sql.NullString
+		_ = db.QueryRowContext(ctx, "SELECT models, pricing, model_metadata, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &pricingRaw, &metadataRaw, &enabledRaw, &disabledRaw)
 		existing := []string{}
 		if modelsRaw.Valid && modelsRaw.String != "" {
 			_ = json.Unmarshal([]byte(modelsRaw.String), &existing)
@@ -88,25 +88,27 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		if metadataRaw.Valid && metadataRaw.String != "" {
 			_ = json.Unmarshal([]byte(metadataRaw.String), &existingMetadata)
 		}
+		existingEnabled := endpointWhitelist(existing, enabledRaw, disabledRaw)
 		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET last_checked = ? WHERE id = ?", checkedAt, id)
 		s.invalidateRouteCache()
 		response.JSON(w, http.StatusOK, map[string]interface{}{
-			"success":  true,
-			"models":   existing,
-			"pricing":  existingPricing,
-			"metadata": existingMetadata,
+			"success":        true,
+			"models":         existing,
+			"enabledModels":  existingEnabled,
+			"disabledModels": subtractModels(existing, existingEnabled),
+			"pricing":        existingPricing,
+			"metadata":       existingMetadata,
 		})
 		return
 	}
 
 	if len(modelsList) == 0 {
 		// 拉取「成功」但上游返回空列表：视为上游异常/临时响应，保留库中旧模型
-		// 与旧定价——否则一次空响应会清空 models，下次刷新会把全部模型判成
-		// 「新增」并入停用名单，静默批量停用用户已启用的模型。仅更新 last_checked。
+		// 与旧定价，避免一次空响应清空 models。仅更新 last_checked。
 		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET last_checked = ? WHERE id = ?", checkedAt, id)
 		s.invalidateRouteCache()
-		var emptyModelsRaw, emptyPricingRaw, emptyDisabledRaw, emptyMetadataRaw sql.NullString
-		_ = db.QueryRowContext(ctx, "SELECT models, pricing, disabled_models, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&emptyModelsRaw, &emptyPricingRaw, &emptyDisabledRaw, &emptyMetadataRaw)
+		var emptyModelsRaw, emptyPricingRaw, emptyEnabledRaw, emptyDisabledRaw, emptyMetadataRaw sql.NullString
+		_ = db.QueryRowContext(ctx, "SELECT models, pricing, enabled_models, disabled_models, model_metadata FROM modelhub_endpoints WHERE id = ?", id).Scan(&emptyModelsRaw, &emptyPricingRaw, &emptyEnabledRaw, &emptyDisabledRaw, &emptyMetadataRaw)
 		existing := []string{}
 		if emptyModelsRaw.Valid && strings.TrimSpace(emptyModelsRaw.String) != "" {
 			_ = json.Unmarshal([]byte(emptyModelsRaw.String), &existing)
@@ -115,10 +117,7 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		if emptyPricingRaw.Valid && strings.TrimSpace(emptyPricingRaw.String) != "" {
 			_ = json.Unmarshal([]byte(emptyPricingRaw.String), &existingPricing)
 		}
-		curDisabled := []string{}
-		if emptyDisabledRaw.Valid && strings.TrimSpace(emptyDisabledRaw.String) != "" {
-			_ = json.Unmarshal([]byte(emptyDisabledRaw.String), &curDisabled)
-		}
+		existingEnabled := endpointWhitelist(existing, emptyEnabledRaw, emptyDisabledRaw)
 		existingMetadata := ModelMetadataMap{}
 		if emptyMetadataRaw.Valid && strings.TrimSpace(emptyMetadataRaw.String) != "" {
 			_ = json.Unmarshal([]byte(emptyMetadataRaw.String), &existingMetadata)
@@ -126,9 +125,10 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 		response.JSON(w, http.StatusOK, map[string]interface{}{
 			"success":        true,
 			"models":         existing,
+			"enabledModels":  existingEnabled,
+			"disabledModels": subtractModels(existing, existingEnabled),
 			"pricing":        existingPricing,
 			"metadata":       existingMetadata,
-			"disabledModels": curDisabled,
 			"emptyUpstream":  true,
 		})
 		return
@@ -138,35 +138,33 @@ func (s *Service) getEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	pricingJSON, _ := json.Marshal(pricing)
 	metadataJSON, _ := json.Marshal(metadata)
 
-	// 新增/刷新模型默认停用：新出现（不在旧 models）的模型并入 disabled_models。
-	// 读取旧状态失败时保守跳过 disabled 覆盖——把全量模型误判为新增会批量
-	// 停用用户已启用的模型，比少合并一次严重得多。
-	var curModelsRaw, disabledRaw sql.NullString
+	// 白名单模式：刷新只更新上游完整目录 models，不修改已初始化的启用白名单。
+	// enabled_models 为 NULL 时按历史黑名单迁移；空端点首次拿到目录则整体启用。
+	var curModelsRaw, enabledRaw, disabledRaw sql.NullString
+	enabledJSON := ""
 	disabledJSON := ""
-	if err := db.QueryRowContext(ctx, "SELECT models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&curModelsRaw, &disabledRaw); err == nil {
-		oldModels := []string{}
-		if curModelsRaw.Valid && strings.TrimSpace(curModelsRaw.String) != "" {
-			_ = json.Unmarshal([]byte(curModelsRaw.String), &oldModels)
-		}
-		curDisabled := []string{}
-		if disabledRaw.Valid && strings.TrimSpace(disabledRaw.String) != "" {
-			_ = json.Unmarshal([]byte(disabledRaw.String), &curDisabled)
-		}
-		disabledList := mergeNewModelDisabled(oldModels, modelsList, curDisabled)
-		disabledBytes, _ := json.Marshal(disabledList)
-		disabledJSON = string(disabledBytes)
+	whitelist := []string{}
+	if err := db.QueryRowContext(ctx, "SELECT models, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&curModelsRaw, &enabledRaw, &disabledRaw); err == nil {
+		whitelist = endpointWhitelistForRefresh(enabledRaw, curModelsRaw, disabledRaw, modelsList)
+		enabledJSON = endpointWhitelistJSON(whitelist)
+		disabledJSON = endpointDisabledJSON(modelsList, whitelist)
 	}
-	if disabledJSON != "" {
-		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, model_metadata = ?, disabled_models = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), string(metadataJSON), disabledJSON, checkedAt, id)
+	if enabledJSON != "" {
+		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, model_metadata = ?, enabled_models = ?, disabled_models = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), string(metadataJSON), enabledJSON, disabledJSON, checkedAt, id)
 	} else {
 		_, _ = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, pricing = ?, model_metadata = ?, last_checked = ? WHERE id = ?", string(modelsJSON), string(pricingJSON), string(metadataJSON), checkedAt, id)
 	}
 	s.invalidateRouteCache()
 
-	response.JSON(w, http.StatusOK, map[string]interface{}{
+	res := map[string]interface{}{
 		"success": true,
 		"models":  modelsList,
-	})
+	}
+	if enabledJSON != "" {
+		res["enabledModels"] = whitelist
+		res["disabledModels"] = subtractModels(modelsList, whitelist)
+	}
+	response.JSON(w, http.StatusOK, res)
 }
 
 // setOf 把切片转成 map[string]bool 去重。
@@ -219,36 +217,31 @@ func (s *Service) toggleEndpointModel(w http.ResponseWriter, r *http.Request, id
 	}
 	defer db.Close()
 
-	var disabledRaw sql.NullString
-	err = db.QueryRowContext(ctx, "SELECT disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&disabledRaw)
+	var modelsRaw, enabledRaw, disabledRaw sql.NullString
+	err = db.QueryRowContext(ctx, "SELECT models, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &enabledRaw, &disabledRaw)
 	if err != nil {
 		response.JSON(w, http.StatusNotFound, map[string]string{"error": "端点不存在"})
 		return
 	}
 
-	disabled := []string{}
-	if disabledRaw.Valid && disabledRaw.String != "" {
-		_ = json.Unmarshal([]byte(disabledRaw.String), &disabled)
-	}
-
-	disabledSet := make(map[string]bool, len(disabled)+1)
-	for _, m := range disabled {
-		disabledSet[m] = true
+	models, _ := parseModelList(modelsRaw)
+	enabledSet := make(map[string]bool)
+	for _, m := range endpointWhitelist(models, enabledRaw, disabledRaw) {
+		enabledSet[m] = true
 	}
 	if req.Enabled {
-		delete(disabledSet, model)
+		enabledSet[model] = true
 	} else {
-		disabledSet[model] = true
+		delete(enabledSet, model)
 	}
-
-	next := make([]string, 0, len(disabledSet))
-	for m := range disabledSet {
+	next := make([]string, 0, len(enabledSet))
+	for m := range enabledSet {
 		next = append(next, m)
 	}
-	sort.Strings(next)
+	next = normalizeModelList(next)
+	disabled := subtractModels(models, next)
 
-	disabledJSON, _ := json.Marshal(next)
-	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET disabled_models = ? WHERE id = ?", string(disabledJSON), id)
+	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET enabled_models = ?, disabled_models = ? WHERE id = ?", endpointWhitelistJSON(next), endpointDisabledJSON(models, next), id)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -259,7 +252,8 @@ func (s *Service) toggleEndpointModel(w http.ResponseWriter, r *http.Request, id
 		"success":        true,
 		"model":          model,
 		"enabled":        req.Enabled,
-		"disabledModels": next,
+		"enabledModels":  next,
+		"disabledModels": disabled,
 	})
 }
 
@@ -297,38 +291,34 @@ func (s *Service) toggleEndpointModelsBatch(w http.ResponseWriter, r *http.Reque
 	}
 	defer db.Close()
 
-	var disabledRaw sql.NullString
-	err = db.QueryRowContext(ctx, "SELECT disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&disabledRaw)
+	var modelsRaw, enabledRaw, disabledRaw sql.NullString
+	err = db.QueryRowContext(ctx, "SELECT models, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &enabledRaw, &disabledRaw)
 	if err != nil {
 		response.JSON(w, http.StatusNotFound, map[string]string{"error": "端点不存在"})
 		return
 	}
 
-	disabledSet := make(map[string]bool)
-	if disabledRaw.Valid && disabledRaw.String != "" {
-		var existing []string
-		if err := json.Unmarshal([]byte(disabledRaw.String), &existing); err == nil {
-			for _, m := range existing {
-				disabledSet[m] = true
-			}
-		}
+	models, _ := parseModelList(modelsRaw)
+	enabledSet := make(map[string]bool)
+	for _, m := range endpointWhitelist(models, enabledRaw, disabledRaw) {
+		enabledSet[m] = true
 	}
 	for _, m := range cleaned {
 		if req.Enabled {
-			delete(disabledSet, m)
+			enabledSet[m] = true
 		} else {
-			disabledSet[m] = true
+			delete(enabledSet, m)
 		}
 	}
 
-	next := make([]string, 0, len(disabledSet))
-	for m := range disabledSet {
+	next := make([]string, 0, len(enabledSet))
+	for m := range enabledSet {
 		next = append(next, m)
 	}
-	sort.Strings(next)
+	next = normalizeModelList(next)
+	disabled := subtractModels(models, next)
 
-	disabledJSON, _ := json.Marshal(next)
-	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET disabled_models = ? WHERE id = ?", string(disabledJSON), id)
+	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET enabled_models = ?, disabled_models = ? WHERE id = ?", endpointWhitelistJSON(next), endpointDisabledJSON(models, next), id)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -338,7 +328,8 @@ func (s *Service) toggleEndpointModelsBatch(w http.ResponseWriter, r *http.Reque
 	response.JSON(w, http.StatusOK, map[string]interface{}{
 		"success":        true,
 		"enabled":        req.Enabled,
-		"disabledModels": next,
+		"enabledModels":  next,
+		"disabledModels": disabled,
 	})
 }
 
@@ -380,50 +371,40 @@ func (s *Service) addEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	}
 	defer db.Close()
 
-	var modelsRaw, disabledRaw sql.NullString
-	err = db.QueryRowContext(ctx, "SELECT models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &disabledRaw)
+	var modelsRaw, enabledRaw, disabledRaw sql.NullString
+	err = db.QueryRowContext(ctx, "SELECT models, enabled_models, disabled_models FROM modelhub_endpoints WHERE id = ?", id).Scan(&modelsRaw, &enabledRaw, &disabledRaw)
 	if err != nil {
 		response.JSON(w, http.StatusNotFound, map[string]string{"error": "端点不存在"})
 		return
 	}
 
+	oldModels, _ := parseModelList(modelsRaw)
 	var next []string
 	if req.Replace {
-		// 全量替换：提交列表即最终列表。清空文本提交即清空手动模型。
-		next = cleaned
+		// 全量替换：提交列表即最终目录；白名单保持不变，新增模型不在白名单内默认停用。
+		next = normalizeModelList(cleaned)
 	} else {
-		existing := []string{}
-		if modelsRaw.Valid && modelsRaw.String != "" {
-			_ = json.Unmarshal([]byte(modelsRaw.String), &existing)
-		}
-		set := make(map[string]bool, len(existing)+len(cleaned))
-		for _, m := range existing {
-			set[m] = true
+		existingSet := make(map[string]bool, len(oldModels)+len(cleaned))
+		for _, m := range oldModels {
+			existingSet[m] = true
 		}
 		for _, m := range cleaned {
-			set[m] = true
+			existingSet[m] = true
 		}
-		next = make([]string, 0, len(set))
-		for m := range set {
+		next = make([]string, 0, len(existingSet))
+		for m := range existingSet {
 			next = append(next, m)
 		}
+		next = normalizeModelList(next)
 	}
-	sort.Strings(next)
-
-	// 新增模型默认停用：next 里不在原 models 的并入 disabled_models。
-	oldModels := []string{}
-	if modelsRaw.Valid && strings.TrimSpace(modelsRaw.String) != "" {
-		_ = json.Unmarshal([]byte(modelsRaw.String), &oldModels)
+	// 尚未初始化白名单的空端点首次拿到目录时整体启用；已初始化的白名单保持不变。
+	enabled := endpointWhitelist(oldModels, enabledRaw, disabledRaw)
+	if !enabledRaw.Valid && len(oldModels) == 0 {
+		enabled = normalizeModelList(next)
 	}
-	disabled := []string{}
-	if disabledRaw.Valid && strings.TrimSpace(disabledRaw.String) != "" {
-		_ = json.Unmarshal([]byte(disabledRaw.String), &disabled)
-	}
-	disabled = mergeNewModelDisabled(oldModels, next, disabled)
-	disabledJSON, _ := json.Marshal(disabled)
 
 	modelsJSON, _ := json.Marshal(next)
-	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, disabled_models = ? WHERE id = ?", string(modelsJSON), string(disabledJSON), id)
+	_, err = db.ExecContext(ctx, "UPDATE modelhub_endpoints SET models = ?, enabled_models = ?, disabled_models = ? WHERE id = ?", string(modelsJSON), endpointWhitelistJSON(enabled), endpointDisabledJSON(next, enabled), id)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -433,6 +414,7 @@ func (s *Service) addEndpointModels(w http.ResponseWriter, r *http.Request, id s
 	response.JSON(w, http.StatusOK, map[string]interface{}{
 		"success":        true,
 		"models":         next,
-		"disabledModels": disabled,
+		"enabledModels":  enabled,
+		"disabledModels": subtractModels(next, enabled),
 	})
 }

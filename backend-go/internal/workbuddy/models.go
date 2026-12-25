@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
+
+	"github.com/iwvw/api-monitor/backend-go/internal/modelwhitelist"
 )
 
 // modelsInternal 返回当前模型目录快照（未加对外前缀）。
@@ -34,9 +37,10 @@ func (s *Service) catalog(ctx context.Context) []ModelInfo {
 		return s.modelsInternal()
 	}
 	s.storeCatalogSnapshot(merged, sets)
-	// 目录刷新后同步到已接入网关端点的 models 列。目录是动态的，
-	// 只靠「接入那一刻」写一次的话，先接入后拉目录的场景会长期停在空列表。
-	go s.writeLinkedEndpointModels(context.Background(), s.prefixModelNames(modelIDsOf(merged)))
+	// 首次拿到目录时把存量黑名单迁移成白名单并持久化，之后新增模型默认停用。
+	s.initModelWhitelist(ctx, merged)
+	// 目录刷新后同步到已接入网关端点：models 写完整目录，enabled_models 写白名单。
+	s.syncLinkedEndpointModels(ctx)
 	return merged
 }
 
@@ -325,6 +329,71 @@ func (s *Service) writeLinkedEndpointModels(ctx context.Context, names []string)
 		string(payload), time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
 }
 
+func normalizeEnabledModels(names []string) []string {
+	return modelwhitelist.Normalize(names)
+}
+
+// initModelWhitelist 在首次拿到目录后按「当前目录 - 旧停用名单」初始化白名单并持久化。
+func (s *Service) initModelWhitelist(ctx context.Context, models []ModelInfo) {
+	st := s.Settings()
+	if st.EnabledModels != nil || len(models) == 0 {
+		return
+	}
+	disabled := s.disabledSet()
+	enabled := make([]string, 0, len(models))
+	for _, m := range models {
+		id := s.prefixModel(m.ID)
+		if !disabled[id] {
+			enabled = append(enabled, id)
+		}
+	}
+	st.EnabledModels = normalizeEnabledModels(enabled)
+	_ = s.SaveSettings(ctx, st)
+}
+
+// ensureModelWhitelist 用缓存目录补齐尚未初始化的白名单（不回源，避免设置/开关
+// 路径触发网络请求）。缓存为空时保持 nil 哨兵，等首次目录到达后再初始化。
+func (s *Service) ensureModelWhitelist(ctx context.Context) {
+	if s.Settings().EnabledModels != nil {
+		return
+	}
+	s.initModelWhitelist(ctx, s.modelsInternal())
+}
+
+// effectiveEnabledSet 返回当前生效的白名单集合（对外带前缀名）。
+// EnabledModels 为 nil 时按旧黑名单语义计算（缓存目录 - 停用模型）。
+func (s *Service) effectiveEnabledSet(st Settings) map[string]bool {
+	out := map[string]bool{}
+	if st.EnabledModels != nil {
+		for _, name := range normalizeEnabledModels(st.EnabledModels) {
+			out[name] = true
+		}
+		return out
+	}
+	disabled := s.disabledSet()
+	for _, m := range s.modelsInternal() {
+		id := s.prefixModel(m.ID)
+		if !disabled[id] {
+			out[id] = true
+		}
+	}
+	return out
+}
+
+// isModelEnabledName 判断对外模型名是否启用。存量未初始化白名单时保持旧黑名单
+// 语义（只拦明确停用的模型）；白名单已初始化后不在白名单内一律拒绝。
+func (s *Service) isModelEnabledName(name string) bool {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	st := s.Settings()
+	if st.EnabledModels == nil {
+		return !s.disabledSet()[name]
+	}
+	return s.effectiveEnabledSet(st)[name]
+}
+
 // allModelIDs 返回对外（带前缀）的模型 ID 列表。
 func (s *Service) allModelIDs(ctx context.Context) []string {
 	models := s.catalog(ctx)
@@ -370,7 +439,7 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	models := s.catalog(r.Context())
-	disabled := s.disabledSet()
+	enabledSet := s.effectiveEnabledSet(s.Settings())
 	// 区域可用集合：回答「这个模型能被哪个区域的账号调用」，而不只是「目录里列出」。
 	// 两者不同：办公版（wb）目录不列 deepseek-v4.1-flash，但办公版账号实测可以
 	// 调用它（wb 与 cn 同域同模型命名空间，见 buildRegionModelSet 的扩展）。
@@ -409,7 +478,7 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 			"idRegions":            m.IDRegions,
 			"routableRegions":      routableRegions,
 			"internationalOnly":    m.InternationalOnly,
-			"enabled":              !disabled[id],
+			"enabled":              enabledSet[id],
 			// 能力与运营情报：思考档位、默认模型、限时促销、套餐门槛、多模态禁用。
 			"thinking":           m.Thinking,
 			"isDefault":          m.IsDefault,
@@ -506,35 +575,56 @@ func (s *Service) handleBatchToggleModels(w http.ResponseWriter, r *http.Request
 func (s *Service) setModelsEnabled(ctx context.Context, ids []string, enabled bool) error {
 	s.accountsMu.Lock()
 	defer s.accountsMu.Unlock()
+	s.ensureModelWhitelist(ctx)
 	st := s.Settings()
 	disabled := map[string]bool{}
 	for _, d := range st.DisabledModels {
 		disabled[d] = true
 	}
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
+	if st.EnabledModels != nil {
+		enabledSet := map[string]bool{}
+		for _, name := range st.EnabledModels {
+			enabledSet[name] = true
 		}
-		if enabled {
-			delete(disabled, id)
-		} else {
-			disabled[id] = true
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if enabled {
+				enabledSet[id] = true
+				delete(disabled, id)
+			} else {
+				delete(enabledSet, id)
+				disabled[id] = true
+			}
+		}
+		nextEnabled := make([]string, 0, len(enabledSet))
+		for k := range enabledSet {
+			nextEnabled = append(nextEnabled, k)
+		}
+		st.EnabledModels = normalizeEnabledModels(nextEnabled)
+	} else {
+		// 目录尚未到达：保持白名单未初始化，先记录旧黑名单，等目录到达再迁移。
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if enabled {
+				delete(disabled, id)
+			} else {
+				disabled[id] = true
+			}
 		}
 	}
 	st.DisabledModels = st.DisabledModels[:0]
 	for k := range disabled {
 		st.DisabledModels = append(st.DisabledModels, k)
 	}
-	if err := s.SaveSettings(ctx, st); err != nil {
-		return err
-	}
-	// 关键：同步到已接入网关端点的 models/disabled_models 列。网关是按 disabled_models
-	// 拦截请求的（modelhub/relay.go 的 resolveEndpointModel → isModelDisabled），只写插件
-	// 自己的设置不会让网关侧停止把该模型路由过来；models 列则收敛为启用项，
-	// 与中继面 /v1/models 口径一致，避免首次加载显示全量目录。
-	s.syncLinkedEndpointModels(ctx)
-	return nil
+	sort.Strings(st.DisabledModels)
+	// SaveSettings 内部已把启用名单与停用名单同步到已接入端点，无需重复同步。
+	return s.SaveSettings(ctx, st)
 }
 
 // refreshLinkedEndpointModels 把 model_mappings 的 key 从旧前缀迁移到新前缀，

@@ -222,6 +222,7 @@ func (s *Service) ensureCatalog(ctx context.Context) {
 		}
 		s.storeRegionCatalog(region, models)
 	}
+	s.ensureModelWhitelist(ctx)
 }
 
 // StartModelRefresh 后台定期回源刷新模型目录；ctx 取消时退出。启动时先立刻拉一次。

@@ -16,8 +16,79 @@ import (
 
 	engineag "github.com/iwvw/api-monitor/backend-go/internal/antigravity/engine/pkg/antigravity"
 	"github.com/iwvw/api-monitor/backend-go/internal/applog"
+	"github.com/iwvw/api-monitor/backend-go/internal/modelwhitelist"
 	"github.com/iwvw/api-monitor/backend-go/internal/response"
 )
+
+func normalizeEnabledModels(names []string) []string {
+	return modelwhitelist.Normalize(names)
+}
+
+func subtractModelNames(all, enabled []string) []string {
+	return modelwhitelist.Subtract(all, enabled)
+}
+
+// enabledRawIDs 返回 rawNames 中处于启用白名单的上游模型 ID。
+// EnabledModels 为 nil 时按旧黑名单语义计算（rawNames - DisabledModels）。
+func enabledRawIDs(st Settings, rawNames []string) []string {
+	out := make([]string, 0, len(rawNames))
+	if st.EnabledModels != nil {
+		enabled := make(map[string]bool, len(st.EnabledModels))
+		for _, id := range normalizeEnabledModels(st.EnabledModels) {
+			enabled[id] = true
+		}
+		for _, id := range rawNames {
+			if enabled[id] {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	disabled := make(map[string]bool, len(st.DisabledModels))
+	for _, id := range st.DisabledModels {
+		disabled[id] = true
+	}
+	for _, id := range rawNames {
+		if !disabled[id] {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+// effectiveEnabledFromCatalog 返回目录内启用的上游模型 ID 集合。
+func effectiveEnabledFromCatalog(st Settings, models map[string]engineag.ModelInfo) map[string]bool {
+	rawNames := make([]string, 0, len(models))
+	for id := range models {
+		rawNames = append(rawNames, id)
+	}
+	out := make(map[string]bool)
+	for _, id := range enabledRawIDs(st, rawNames) {
+		out[id] = true
+	}
+	return out
+}
+
+// initModelWhitelist 首次拿到目录后按「当前目录 - 旧停用名单」初始化白名单并持久化。
+func (s *Service) initModelWhitelist(ctx context.Context, models map[string]engineag.ModelInfo) {
+	st := s.Settings()
+	if st.EnabledModels != nil || len(models) == 0 {
+		return
+	}
+	rawNames := make([]string, 0, len(models))
+	for id := range models {
+		rawNames = append(rawNames, id)
+	}
+	sort.Strings(rawNames)
+	st.EnabledModels = normalizeEnabledModels(enabledRawIDs(st, rawNames))
+	_ = s.SaveSettings(ctx, st)
+}
+
+// ensureEndpointEnabledColumn 兼容测试/旧库中尚未包含 enabled_models 列的端点表。
+// 列已存在或表不存在时的错误可安全忽略。
+func (s *Service) ensureEndpointEnabledColumn(ctx context.Context, db *sql.DB) {
+	_, _ = db.ExecContext(ctx, `ALTER TABLE modelhub_endpoints ADD COLUMN enabled_models TEXT`)
+}
 
 // pendingOAuth 暂存待完成授权的 PKCE verifier（按 state 索引，30 分钟过期）。
 // 由服务端持有，前端只回传回调地址即可，避免 verifier 随前端状态丢失。
@@ -119,9 +190,11 @@ func (s *Service) handleSettings(w http.ResponseWriter, r *http.Request) {
 			response.Error(w, http.StatusBadRequest, "请求体解析失败")
 			return
 		}
-		// 保留已有账号列表：设置表单不编辑账号。
+		// 保留已有账号列表与模型白名单：设置表单不编辑账号，更不能把启停状态覆盖。
 		cur := s.Settings()
 		body.Accounts = cur.Accounts
+		body.DisabledModels = cur.DisabledModels
+		body.EnabledModels = cur.EnabledModels
 		if err := s.SaveSettings(r.Context(), body); err != nil {
 			response.Error(w, http.StatusInternalServerError, err.Error())
 			return
@@ -149,6 +222,7 @@ func (s *Service) publicSettings() map[string]interface{} {
 		"modelPrefix":         st.ModelPrefix,
 		"quotaMonitorEnabled": st.QuotaMonitorEnabled,
 		"disabledModels":      st.DisabledModels,
+		"enabledModels":       st.EnabledModels,
 		"modelAliases":        st.ModelAliases,
 		"accountStrategy":     normalizeStrategy(st.AccountStrategy),
 		"accounts":            []accountView{},
@@ -607,10 +681,11 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	disabled := map[string]bool{}
-	for _, d := range s.Settings().DisabledModels {
-		disabled[d] = true
+	if strings.TrimSpace(email) == "" {
+		// 全部账号取并集时 fetchExposedModels 已触发首次白名单初始化。
+		s.initModelWhitelist(ctx, models)
 	}
+	enabled := effectiveEnabledFromCatalog(s.Settings(), models)
 	names := make([]string, 0, len(models))
 	for k := range models {
 		names = append(names, k)
@@ -638,7 +713,7 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 			"maxTokens":        mi.MaxTokens,
 			"maxOutputTokens":  mi.MaxOutputTokens,
 			"supportsThinking": supportsThinking,
-			"enabled":          !disabled[n],
+			"enabled":          enabled[n],
 		}
 		if thinkingMeta != nil {
 			item["thinking"] = thinkingMeta
@@ -661,21 +736,9 @@ func (s *Service) handleToggleModel(w http.ResponseWriter, r *http.Request, mode
 		response.Error(w, http.StatusBadRequest, "缺少 enabled")
 		return
 	}
-	st := s.Settings()
-	disabled := map[string]bool{}
-	for _, d := range st.DisabledModels {
-		disabled[d] = true
-	}
-	if *body.Enabled {
-		delete(disabled, modelID)
-	} else {
-		disabled[modelID] = true
-	}
-	st.DisabledModels = st.DisabledModels[:0]
-	for k := range disabled {
-		st.DisabledModels = append(st.DisabledModels, k)
-	}
-	if err := s.SaveSettings(r.Context(), st); err != nil {
+	// 首次切换前若白名单尚未初始化，先拉一次目录完成迁移（失败时保持旧黑名单语义）。
+	s.initModelWhitelist(r.Context(), s.fetchExposedModels(r.Context()))
+	if err := s.toggleEnabledModels(r.Context(), []string{modelID}, *body.Enabled); err != nil {
 		response.Error(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -696,30 +759,63 @@ func (s *Service) handleBatchToggleModels(w http.ResponseWriter, r *http.Request
 		response.Error(w, http.StatusBadRequest, "缺少 enabled")
 		return
 	}
+	s.initModelWhitelist(r.Context(), s.fetchExposedModels(r.Context()))
+	if err := s.toggleEnabledModels(r.Context(), body.Models, *body.Enabled); err != nil {
+		response.Error(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	response.JSON(w, http.StatusOK, map[string]interface{}{"success": true})
+}
+
+// toggleEnabledModels 把给定上游模型 ID 批量写入/移出白名单（同时维护旧黑名单镜像）。
+func (s *Service) toggleEnabledModels(ctx context.Context, ids []string, enabled bool) error {
 	st := s.Settings()
 	disabled := map[string]bool{}
 	for _, d := range st.DisabledModels {
 		disabled[d] = true
 	}
-	for _, m := range body.Models {
-		if m == "" {
-			continue
+	if st.EnabledModels != nil {
+		enabledSet := map[string]bool{}
+		for _, id := range st.EnabledModels {
+			enabledSet[id] = true
 		}
-		if *body.Enabled {
-			delete(disabled, m)
-		} else {
-			disabled[m] = true
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if enabled {
+				enabledSet[id] = true
+				delete(disabled, id)
+			} else {
+				delete(enabledSet, id)
+				disabled[id] = true
+			}
+		}
+		next := make([]string, 0, len(enabledSet))
+		for id := range enabledSet {
+			next = append(next, id)
+		}
+		st.EnabledModels = normalizeEnabledModels(next)
+	} else {
+		for _, id := range ids {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if enabled {
+				delete(disabled, id)
+			} else {
+				disabled[id] = true
+			}
 		}
 	}
 	st.DisabledModels = st.DisabledModels[:0]
-	for k := range disabled {
-		st.DisabledModels = append(st.DisabledModels, k)
+	for id := range disabled {
+		st.DisabledModels = append(st.DisabledModels, id)
 	}
-	if err := s.SaveSettings(r.Context(), st); err != nil {
-		response.Error(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	response.JSON(w, http.StatusOK, map[string]interface{}{"success": true})
+	sort.Strings(st.DisabledModels)
+	return s.SaveSettings(ctx, st)
 }
 
 // handleTest 测试上游连通性。
@@ -860,24 +956,32 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	models := s.prefixModelNames(s.fetchModelNames(ctx))
-	modelsJSON, _ := json.Marshal(models)
+	rawNames := s.fetchModelNames(ctx)
+	allModels := s.prefixModelNames(rawNames)
+	st := s.Settings()
+	enabledModels := s.prefixModelNames(enabledRawIDs(st, rawNames))
+	disabledModels := subtractModelNames(allModels, enabledModels)
+	modelsJSON, _ := json.Marshal(allModels)
+	enabledJSON, _ := json.Marshal(enabledModels)
+	disabledJSON, _ := json.Marshal(disabledModels)
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO modelhub_endpoints
-			(id, name, base_url, api_key, headers, disabled_models, proxy_pool, proxy_batches,
+			(id, name, base_url, api_key, headers, disabled_models, enabled_models, proxy_pool, proxy_batches,
 			 auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled,
 			 rate_limit_retry_wait_seconds, protocol, status, enabled, models, created_at, last_checked, sort_order, plugin_id)
-		VALUES (?, ?, ?, ?, '[]', '[]', '[]', '[]', 0, 0, 0, 1, 10, 'auto', 'unknown', 1, ?, ?, ?, 100, 'antigravity')
+		VALUES (?, ?, ?, ?, '[]', ?, ?, '[]', '[]', 0, 0, 0, 1, 10, 'auto', 'unknown', 1, ?, ?, ?, 100, 'antigravity')
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			base_url = excluded.base_url,
 			api_key = excluded.api_key,
 			models = excluded.models,
+			disabled_models = excluded.disabled_models,
+			enabled_models = excluded.enabled_models,
 			enabled = 1,
 			plugin_id = excluded.plugin_id`,
-		linkedEndpointID, linkedEndpointName, s.linkBaseURL(), internalKey, string(modelsJSON), now, now)
+		linkedEndpointID, linkedEndpointName, s.linkBaseURL(), internalKey, string(disabledJSON), string(enabledJSON), string(modelsJSON), now, now)
 	if err != nil {
 		response.Error(w, http.StatusInternalServerError, err.Error())
 		return
@@ -888,7 +992,7 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 		"linked":     true,
 		"endpointId": linkedEndpointID,
 		"baseUrl":    s.linkBaseURL(),
-		"models":     models,
+		"models":     allModels,
 	})
 }
 
@@ -950,7 +1054,9 @@ func (s *Service) fetchExposedModels(ctx context.Context) map[string]engineag.Mo
 		return union
 	}
 	s.setModelVariants(engineag.ThinkingVariantLevels(union))
-	return engineag.CollapseThinkingVariants(union)
+	exposed := engineag.CollapseThinkingVariants(union)
+	s.initModelWhitelist(ctx, exposed)
+	return exposed
 }
 
 // fetchModelNamesUnion 遍历所有可用账号拉模型目录并取并集，折叠思考档位变体后返回名字。
@@ -1026,6 +1132,7 @@ func ensureModelHubEndpointsTable(ctx context.Context, db *sql.DB) error {
 			api_key TEXT NOT NULL,
 			headers TEXT,
 			disabled_models TEXT,
+			enabled_models TEXT,
 			proxy_pool TEXT,
 			proxy_batches TEXT,
 			auto_switch INTEGER DEFAULT 0,

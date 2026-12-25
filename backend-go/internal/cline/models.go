@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/iwvw/api-monitor/backend-go/internal/applog"
+	"github.com/iwvw/api-monitor/backend-go/internal/modelwhitelist"
 )
 
 // ModelInfo 是模型目录里的一项。
@@ -67,6 +68,7 @@ func (s *Service) ensureCatalog(ctx context.Context) {
 		return
 	}
 	s.storeCatalog(models)
+	s.ensureModelWhitelist(ctx)
 }
 
 // storeCatalog 写入目录缓存。
@@ -100,25 +102,73 @@ func (s *Service) StartModelRefresh(ctx context.Context) {
 	}()
 }
 
+func normalizeEnabledModels(names []string) []string {
+	return modelwhitelist.Normalize(names)
+}
+
+// effectiveEnabledSet 返回当前生效的模型白名单集合（对外带前缀名）。
+// EnabledModels 为 nil 时按旧黑名单语义计算（当前目录 - 停用模型）。
+func (s *Service) effectiveEnabledSet(st Settings) map[string]bool {
+	out := map[string]bool{}
+	if st.EnabledModels != nil {
+		for _, name := range normalizeEnabledModels(st.EnabledModels) {
+			out[name] = true
+		}
+		return out
+	}
+	disabled := s.disabledMatchTokens()
+	for _, m := range s.catalog() {
+		if !disabled[strings.ToLower(m.ID)] {
+			out[s.prefixModel(m.ID)] = true
+		}
+	}
+	return out
+}
+
+// ensureModelWhitelist 首次拿到目录后把存量启用列表持久化为白名单，之后新增默认停用。
+func (s *Service) ensureModelWhitelist(ctx context.Context) {
+	st := s.Settings()
+	if st.EnabledModels != nil {
+		return
+	}
+	models := s.catalog()
+	if len(models) == 0 {
+		return
+	}
+	disabled := s.disabledMatchTokens()
+	enabled := make([]string, 0, len(models))
+	for _, m := range models {
+		if !disabled[strings.ToLower(m.ID)] {
+			enabled = append(enabled, s.prefixModel(m.ID))
+		}
+	}
+	st.EnabledModels = normalizeEnabledModels(enabled)
+	_ = s.SaveSettings(ctx, st)
+}
+
 // isModelEnabled 判断给定模型名（可带前缀）是否启用。
 //
-// 白名单语义：不在目录内的模型一律拒绝，避免上游对未知模型回 404 或静默降级。
+// 白名单语义：不在目录内的模型一律拒绝；目录内模型必须命中启用白名单。
 func (s *Service) isModelEnabled(model string) bool {
 	name := strings.TrimSpace(s.stripModelPrefix(strings.TrimSpace(model)))
 	if name == "" {
 		return false
 	}
-	found := false
+	matched := ""
 	for _, m := range s.catalog() {
 		if strings.EqualFold(m.ID, name) {
-			found = true
+			matched = m.ID
 			break
 		}
 	}
-	if !found {
+	if matched == "" {
 		return false
 	}
-	return !s.disabledMatchTokens()[strings.ToLower(name)]
+	st := s.Settings()
+	if st.EnabledModels == nil {
+		return !s.disabledMatchTokens()[strings.ToLower(matched)]
+	}
+	return s.effectiveEnabledSet(st)[s.prefixModel(matched)]
 }
 
 // disabledMatchTokens 返回停用名单归一化的 token 集合（小写、去前缀）。
@@ -133,16 +183,16 @@ func (s *Service) disabledMatchTokens() map[string]bool {
 	return set
 }
 
-// enabledModelIDs 返回对外（带前缀）且未被停用的模型 ID 列表。
+// enabledModelIDs 返回对外（带前缀）且在启用白名单内的模型 ID 列表。
 func (s *Service) enabledModelIDs() []string {
 	models := s.catalog()
-	disabled := s.disabledMatchTokens()
+	enabled := s.effectiveEnabledSet(s.Settings())
 	out := make([]string, 0, len(models))
 	for _, m := range models {
-		if disabled[strings.ToLower(m.ID)] {
-			continue
+		id := s.prefixModel(m.ID)
+		if enabled[id] {
+			out = append(out, id)
 		}
-		out = append(out, s.prefixModel(m.ID))
 	}
 	return out
 }
@@ -158,12 +208,14 @@ func (s *Service) handleModels(w http.ResponseWriter, r *http.Request) {
 		s.ensureCatalog(r.Context())
 		models = s.catalog()
 	}
-	disabled := s.disabledMatchTokens()
+	s.ensureModelWhitelist(r.Context())
+	enabled := s.effectiveEnabledSet(s.Settings())
 	out := make([]map[string]interface{}, 0, len(models))
 	for _, m := range models {
+		id := s.prefixModel(m.ID)
 		entry := map[string]interface{}{
-			"id":      s.prefixModel(m.ID),
-			"enabled": !disabled[strings.ToLower(m.ID)],
+			"id":      id,
+			"enabled": enabled[id],
 		}
 		if m.Name != "" {
 			entry["name"] = m.Name
@@ -228,7 +280,12 @@ func (s *Service) handleBatchToggleModels(w http.ResponseWriter, r *http.Request
 func (s *Service) setModelsEnabled(ctx context.Context, ids []string, enabled bool) error {
 	s.accountsMu.Lock()
 	defer s.accountsMu.Unlock()
+	s.ensureModelWhitelist(ctx)
 	st := s.Settings()
+	enabledSet := map[string]bool{}
+	for _, name := range st.EnabledModels {
+		enabledSet[name] = true
+	}
 	disabled := map[string]bool{}
 	for _, d := range st.DisabledModels {
 		disabled[d] = true
@@ -240,6 +297,7 @@ func (s *Service) setModelsEnabled(ctx context.Context, ids []string, enabled bo
 		}
 		prefixed := s.prefixModel(strings.TrimSpace(s.stripModelPrefix(id)))
 		if enabled {
+			enabledSet[prefixed] = true
 			// 启用：把停用名单里指向同一模型的条目（含旧前缀残留）一并移除。
 			name := strings.ToLower(strings.TrimSpace(s.stripModelPrefix(id)))
 			for existing := range disabled {
@@ -248,9 +306,15 @@ func (s *Service) setModelsEnabled(ctx context.Context, ids []string, enabled bo
 				}
 			}
 		} else {
+			delete(enabledSet, prefixed)
 			disabled[prefixed] = true
 		}
 	}
+	nextEnabled := make([]string, 0, len(enabledSet))
+	for k := range enabledSet {
+		nextEnabled = append(nextEnabled, k)
+	}
+	st.EnabledModels = normalizeEnabledModels(nextEnabled)
 	st.DisabledModels = st.DisabledModels[:0]
 	for k := range disabled {
 		st.DisabledModels = append(st.DisabledModels, k)

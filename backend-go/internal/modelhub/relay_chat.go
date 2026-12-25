@@ -28,7 +28,7 @@ func (s *Service) resolveEndpointModel(ep Endpoint, requested string) (string, b
 		if first == "" {
 			first = real
 		}
-		if !isModelDisabled(ep.DisabledModels, real) {
+		if endpointModelEnabled(ep, real) {
 			return real, true
 		}
 	}
@@ -44,12 +44,12 @@ func (s *Service) resolveEndpointModel(ep Endpoint, requested string) (string, b
 				break
 			}
 		}
-		if directOK && !isModelDisabled(ep.DisabledModels, requested) {
+		if directOK && endpointModelEnabled(ep, requested) {
 			return requested, true
 		}
 		return "", false
 	}
-	return requested, !isModelDisabled(ep.DisabledModels, requested)
+	return requested, endpointModelEnabled(ep, requested)
 }
 
 // reasoningVendorHints 是「要求带工具调用的 assistant 历史回合携带推理内容」的

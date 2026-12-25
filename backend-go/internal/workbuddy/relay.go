@@ -35,15 +35,15 @@ func (s *Service) serveRelay(w http.ResponseWriter, r *http.Request, stripped st
 	}
 }
 
-// serveRelayModels 输出带前缀、且过滤掉停用项的模型列表。
+// serveRelayModels 输出带前缀、且在白名单内的模型列表。
 // 网关用它校验/刷新端点模型名单。
 func (s *Service) serveRelayModels(w http.ResponseWriter) {
 	models := s.catalog(context.Background())
-	disabled := s.disabledSet()
+	enabledSet := s.effectiveEnabledSet(s.Settings())
 	out := make([]map[string]interface{}, 0, len(models))
 	for _, m := range models {
 		id := s.prefixModel(m.ID)
-		if disabled[id] {
+		if !enabledSet[id] {
 			continue
 		}
 		out = append(out, map[string]interface{}{
@@ -128,9 +128,9 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 停用模型先判、且不依赖是否有可用账号：这是最廉价也最准确的一道闸，
 	// 也覆盖了直连 /api/workbuddy/v1（绕过网关）的情况。
 	requested := s.clientsModelName(body)
-	if requested != "" && s.disabledSet()[requested] {
+	if requested != "" && !s.isModelEnabledName(requested) {
 		writeOpenAIError(w, http.StatusNotFound,
-			"模型 "+requested+" 已在 WorkBuddy 插件中停用", "model_not_found")
+			"模型 "+requested+" 未在 WorkBuddy 插件中启用", "model_not_found")
 		return
 	}
 

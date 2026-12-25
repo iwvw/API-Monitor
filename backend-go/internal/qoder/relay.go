@@ -51,6 +51,7 @@ func (s *Service) serveRelay(w http.ResponseWriter, r *http.Request, stripped st
 
 // serveRelayModels 输出带前缀、且过滤掉停用项的模型列表。
 func (s *Service) serveRelayModels(w http.ResponseWriter, r *http.Request) {
+	s.ensureModelWhitelist(r.Context())
 	models := s.catalog()
 	out := make([]map[string]interface{}, 0, len(models))
 	for _, m := range models {
@@ -101,6 +102,7 @@ func (s *Service) serveChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadRequest, "缺少 model", "invalid_request_error")
 		return
 	}
+	s.ensureModelWhitelist(r.Context())
 	if !s.isModelEnabled(model) {
 		writeOpenAIError(w, http.StatusBadRequest, "模型已停用: "+model, "invalid_request_error")
 		return

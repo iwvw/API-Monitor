@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -45,8 +46,11 @@ type Settings struct {
 	Accounts []Account `json:"accounts"`
 	// ProxyPoolID 引用独立代理池插件（/api/proxypool）的池；空 = 直连。
 	ProxyPoolID string `json:"proxyPoolId"`
-	// DisabledModels 被停用的模型（上游模型列表中不对外提供）。
+	// DisabledModels 是旧黑名单字段，保留兼容；启停判定以 EnabledModels 为准。
 	DisabledModels []string `json:"disabledModels"`
+	// EnabledModels 是模型启用白名单（上游模型 ID，不含前缀/别名）。nil 表示尚未
+	// 初始化，首次拿到目录时生成并持久化；空数组表示全部停用。
+	EnabledModels []string `json:"enabledModels"`
 	// ModelAliases 模型别名映射：key=上游模型 ID，value=对外别名。
 	// 外部客户端只看到/调用别名，转发时反查回上游 ID。
 	ModelAliases map[string]string `json:"modelAliases,omitempty"`
@@ -311,6 +315,9 @@ func (s *Service) loadSettings(ctx context.Context, db *sql.DB) {
 	if cfg.DisabledModels == nil {
 		cfg.DisabledModels = []string{}
 	}
+	if cfg.EnabledModels != nil {
+		cfg.EnabledModels = normalizeEnabledModels(cfg.EnabledModels)
+	}
 	if cfg.ModelAliases == nil {
 		cfg.ModelAliases = map[string]string{}
 	}
@@ -331,6 +338,9 @@ func (s *Service) Settings() Settings {
 	out := s.settings
 	out.Accounts = append([]Account(nil), s.settings.Accounts...)
 	out.DisabledModels = append([]string(nil), s.settings.DisabledModels...)
+	if s.settings.EnabledModels != nil {
+		out.EnabledModels = append([]string{}, s.settings.EnabledModels...)
+	}
 	out.ModelAliases = make(map[string]string, len(s.settings.ModelAliases))
 	for k, v := range s.settings.ModelAliases {
 		out.ModelAliases[k] = v
@@ -449,6 +459,13 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	if next.ModelAliases == nil {
 		next.ModelAliases = map[string]string{}
 	}
+	currentEnabled := s.Settings().EnabledModels
+	if next.EnabledModels == nil && currentEnabled != nil {
+		next.EnabledModels = append([]string{}, currentEnabled...)
+	}
+	if next.EnabledModels != nil {
+		next.EnabledModels = normalizeEnabledModels(next.EnabledModels)
+	}
 	next.AccountStrategy = normalizeStrategy(next.AccountStrategy)
 	db, err := s.open(ctx)
 	if err != nil {
@@ -469,8 +486,10 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	s.settings = next
 	s.mu.Unlock()
 	if next.ModelPrefix != oldPrefix {
-		// 前缀变更后同步已链接网关端点的模型名单、映射与禁用状态。
+		// 前缀变更后同步已链接网关端点的模型名单、映射与启用状态。
 		s.refreshLinkedEndpointModels(ctx, oldPrefix)
+	} else {
+		s.syncLinkedEndpointStored(ctx)
 	}
 	return nil
 }
@@ -484,31 +503,40 @@ func (s *Service) refreshLinkedEndpointModels(ctx context.Context, oldPrefix str
 		return
 	}
 	defer db.Close()
+	s.ensureEndpointEnabledColumn(ctx, db)
 
 	newPrefix := s.modelPrefix()
 	// 只有上游拉取成功才用「新前缀 + 最新模型」覆盖模型名单；拉取失败（端点不稳定）
 	// 时保留库中已有模型并把旧前缀迁移到新前缀，避免一次瞬时故障把真实模型列表
 	// 覆盖成硬编码兜底（defaultModelNames）或空列表。
-	models := s.prefixModelNames(s.fetchModelNamesNoFallback(ctx))
-	modelsJSON, _ := json.Marshal(models)
+	rawNames := s.fetchModelNamesNoFallback(ctx)
 
-	// 读取当前模型映射与禁用列表，做前缀迁移（别名 value 不受前缀影响，保留不动）。
-	var modelsRaw, mappingsRaw, disabledRaw sql.NullString
+	// 读取当前模型映射与模型列表，做前缀迁移（别名 value 不受前缀影响，保留不动）。
+	var modelsRaw, mappingsRaw sql.NullString
 	_ = db.QueryRowContext(ctx, `
-		SELECT models, model_mappings, disabled_models FROM modelhub_endpoints WHERE id = ?`,
-		linkedEndpointID).Scan(&modelsRaw, &mappingsRaw, &disabledRaw)
+		SELECT models, model_mappings FROM modelhub_endpoints WHERE id = ?`,
+		linkedEndpointID).Scan(&modelsRaw, &mappingsRaw)
 
-	// 拉取失败且当前已有模型时：保留旧列表并迁移前缀，不清空也不写兜底。
-	if len(models) == 0 && modelsRaw.Valid && modelsRaw.String != "" && modelsRaw.String != "[]" {
+	if len(rawNames) == 0 && modelsRaw.Valid && modelsRaw.String != "" && modelsRaw.String != "[]" {
 		var existing []string
 		if json.Unmarshal([]byte(modelsRaw.String), &existing) == nil && len(existing) > 0 {
-			migrated := make([]string, 0, len(existing))
+			rawNames = make([]string, 0, len(existing))
 			for _, name := range existing {
-				migrated = append(migrated, remapPrefixedName(name, oldPrefix, newPrefix))
+				migrated := remapPrefixedName(name, oldPrefix, newPrefix)
+				// 迁移到新前缀后再剥掉前缀，得到稳定的上游原始 ID 集合。
+				rawNames = append(rawNames, strings.TrimPrefix(migrated, newPrefix))
 			}
-			modelsJSON, _ = json.Marshal(migrated)
 		}
 	}
+
+	st := s.Settings()
+	allModels := s.prefixModelNames(rawNames)
+	enabledRaw := enabledRawIDs(st, rawNames)
+	enabledModels := s.prefixModelNames(enabledRaw)
+	disabledModels := subtractModelNames(allModels, enabledModels)
+	modelsJSON, _ := json.Marshal(allModels)
+	enabledJSON, _ := json.Marshal(enabledModels)
+	disabledJSON, _ := json.Marshal(disabledModels)
 
 	mappings := map[string]string{}
 	if mappingsRaw.Valid && mappingsRaw.String != "" {
@@ -520,20 +548,47 @@ func (s *Service) refreshLinkedEndpointModels(ctx context.Context, oldPrefix str
 	}
 	mappingsJSON, _ := json.Marshal(migratedMappings)
 
-	disabled := []string{}
-	if disabledRaw.Valid && disabledRaw.String != "" {
-		_ = json.Unmarshal([]byte(disabledRaw.String), &disabled)
-	}
-	migratedDisabled := make([]string, 0, len(disabled))
-	for _, name := range disabled {
-		migratedDisabled = append(migratedDisabled, remapPrefixedName(name, oldPrefix, newPrefix))
-	}
-	disabledJSON, _ := json.Marshal(migratedDisabled)
-
 	_, _ = db.ExecContext(ctx, `
-		UPDATE modelhub_endpoints SET models = ?, model_mappings = ?, disabled_models = ?, last_checked = ? WHERE id = ?`,
-		string(modelsJSON), string(mappingsJSON), string(disabledJSON),
+		UPDATE modelhub_endpoints SET models = ?, enabled_models = ?, disabled_models = ?, model_mappings = ?, last_checked = ? WHERE id = ?`,
+		string(modelsJSON), string(enabledJSON), string(disabledJSON), string(mappingsJSON),
 		time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
+}
+
+// syncLinkedEndpointStored 不访问上游，仅按当前设置与端点已存的模型目录刷新
+// enabled_models / disabled_models（模型开关变更时用）。
+func (s *Service) syncLinkedEndpointStored(ctx context.Context) {
+	db, err := s.open(ctx)
+	if err != nil {
+		return
+	}
+	defer db.Close()
+	s.ensureEndpointEnabledColumn(ctx, db)
+
+	var modelsRaw sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT models FROM modelhub_endpoints WHERE id = ?`, linkedEndpointID).Scan(&modelsRaw); err != nil {
+		return
+	}
+	allModels := []string{}
+	if modelsRaw.Valid && modelsRaw.String != "" {
+		_ = json.Unmarshal([]byte(modelsRaw.String), &allModels)
+	}
+	st := s.Settings()
+	prefix := strings.TrimSpace(st.ModelPrefix)
+	rawNames := make([]string, 0, len(allModels))
+	for _, name := range allModels {
+		if prefix != "" {
+			name = strings.TrimPrefix(name, prefix)
+		}
+		rawNames = append(rawNames, name)
+	}
+	enabledRaw := enabledRawIDs(st, rawNames)
+	enabledModels := s.prefixModelNames(enabledRaw)
+	disabledModels := subtractModelNames(allModels, enabledModels)
+	enabledJSON, _ := json.Marshal(enabledModels)
+	disabledJSON, _ := json.Marshal(disabledModels)
+	_, _ = db.ExecContext(ctx, `
+		UPDATE modelhub_endpoints SET enabled_models = ?, disabled_models = ?, last_checked = ? WHERE id = ?`,
+		string(enabledJSON), string(disabledJSON), time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
 }
 
 // externalSelector 返回注入的独立代理池选择器。
@@ -1237,34 +1292,35 @@ func (s *Service) quotaMonitorOnceNow(ctx context.Context) {
 	}
 }
 
-// syncEndpointModels 在插件启动后异步同步模型列表到网关端点表（只更新 models 列）。
+// syncEndpointModels 在插件启动后异步同步模型列表到网关端点表（models 完整目录与
+// enabled_models 白名单）。
 func (s *Service) syncEndpointModels() {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	modelsMap := s.fetchExposedModels(ctx)
+	if len(modelsMap) == 0 {
+		return
+	}
+	rawNames := make([]string, 0, len(modelsMap))
+	for id := range modelsMap {
+		rawNames = append(rawNames, id)
+	}
+	sort.Strings(rawNames)
 	db, err := s.open(ctx)
 	if err != nil {
 		return
 	}
 	defer db.Close()
-	// 获取一个启用账号
-	acc := s.pickAccount()
-	if acc == nil {
-		return
-	}
-	// 获取模型列表
-	modelsMap, err := s.FetchModels(ctx, acc.Email)
-	if err != nil {
-		return
-	}
-	// 提取模型ID并加前缀
-	ids := make([]string, 0, len(modelsMap))
-	for id := range modelsMap {
-		ids = append(ids, id)
-	}
-	prefixed := s.prefixModelNames(ids)
-	modelsJSON, _ := json.Marshal(prefixed)
-	// 只更新 models 列，不动映射/禁用
+	s.ensureEndpointEnabledColumn(ctx, db)
+	st := s.Settings()
+	allModels := s.prefixModelNames(rawNames)
+	enabledModels := s.prefixModelNames(enabledRawIDs(st, rawNames))
+	disabledModels := subtractModelNames(allModels, enabledModels)
+	modelsJSON, _ := json.Marshal(allModels)
+	enabledJSON, _ := json.Marshal(enabledModels)
+	disabledJSON, _ := json.Marshal(disabledModels)
 	_, _ = db.ExecContext(ctx, `
-		UPDATE modelhub_endpoints SET models = ?, last_checked = ? WHERE id = ?`,
-		string(modelsJSON), time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
+		UPDATE modelhub_endpoints SET models = ?, enabled_models = ?, disabled_models = ?, last_checked = ? WHERE id = ?`,
+		string(modelsJSON), string(enabledJSON), string(disabledJSON),
+		time.Now().UTC().Format(time.RFC3339), linkedEndpointID)
 }

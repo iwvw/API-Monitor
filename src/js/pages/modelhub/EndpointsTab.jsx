@@ -23,6 +23,7 @@ import {
 } from '../../components/Icons.jsx';
 import {
   activeModelIdsForEndpoint,
+  disabledModelIdsForEndpoint,
 } from './utils.js';
 import { GATEWAY_KEY_DISPLAY_MASK } from './constants.js';
 import { modelHealthKey } from '../../modules/modelhubModelHealth.js';
@@ -319,9 +320,7 @@ export function EndpointsTab({
               const endpoint = selectedEndpoint;
               const validStatus = endpoint.status === 'valid';
               const invalidStatus = endpoint.status === 'invalid';
-              const disabledModelCount = Array.isArray(endpoint.disabledModels)
-                ? endpoint.disabledModels.length
-                : 0;
+              const disabledModelCount = disabledModelIdsForEndpoint(endpoint).length;
 
               const renderBatchSwitch = () => (
                 <Switch

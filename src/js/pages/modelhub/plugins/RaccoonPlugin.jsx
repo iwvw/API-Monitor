@@ -516,7 +516,11 @@ export function RaccoonPlugin() {
 
   const applyModels = next => {
     setModels(next);
-    setSettings(s => (s ? { ...s, disabledModels: next.filter(m => !m.enabled).map(m => m.id) } : s));
+    setSettings(s => (s ? {
+      ...s,
+      enabledModels: next.filter(m => m.enabled).map(m => m.id),
+      disabledModels: next.filter(m => !m.enabled).map(m => m.id),
+    } : s));
   };
 
   const toggleModel = async (model, enabled) => {

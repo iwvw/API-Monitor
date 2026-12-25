@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/iwvw/api-monitor/backend-go/internal/modelwhitelist"
 )
 
 // linkedEndpointID 是插件接入模型网关端点列表时的固定端点 ID。
@@ -96,33 +98,33 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// models 列写**启用中的**对外模型名（白名单）：网关据此建路由索引，
-	// 目录外或已停用的模型不会出现在索引里。
+	// models 列保存上游完整目录；enabled_models 是唯一准入白名单；disabled_models 是兼容镜像。
+	s.ensureModelWhitelist(ctx)
+	allModels := s.allModelIDs()
 	models := s.enabledModelIDs()
-	modelsJSON, _ := json.Marshal(models)
-	disabled := s.Settings().DisabledModels
-	if disabled == nil {
-		disabled = []string{}
-	}
+	modelsJSON, _ := json.Marshal(allModels)
+	enabledJSON, _ := json.Marshal(models)
+	disabled := modelwhitelist.Subtract(allModels, models)
 	disabledJSON, _ := json.Marshal(disabled)
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	_, err = db.ExecContext(ctx, `
 		INSERT INTO modelhub_endpoints
-			(id, name, base_url, api_key, headers, disabled_models, proxy_pool, proxy_batches,
+			(id, name, base_url, api_key, headers, disabled_models, enabled_models, proxy_pool, proxy_batches,
 			 auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled,
 			 rate_limit_retry_wait_seconds, protocol, status, enabled, models, model_names, created_at, last_checked, sort_order, plugin_id)
-		VALUES (?, ?, ?, ?, '[]', ?, '[]', '[]', 0, 0, 0, 1, 10, 'auto', 'unknown', 1, ?, '{}', ?, ?, 100, 'raccoon')
+		VALUES (?, ?, ?, ?, '[]', ?, ?, '[]', '[]', 0, 0, 0, 1, 10, 'auto', 'unknown', 1, ?, '{}', ?, ?, 100, 'raccoon')
 		ON CONFLICT(id) DO UPDATE SET
 			name = excluded.name,
 			base_url = excluded.base_url,
 			api_key = excluded.api_key,
 			models = excluded.models,
 			disabled_models = excluded.disabled_models,
+			enabled_models = excluded.enabled_models,
 			model_names = excluded.model_names,
 			enabled = 1,
 			plugin_id = excluded.plugin_id`,
-		linkedEndpointID, linkedEndpointName, s.linkBaseURL(), internalKey, string(disabledJSON), string(modelsJSON), now, now)
+		linkedEndpointID, linkedEndpointName, s.linkBaseURL(), internalKey, string(disabledJSON), string(enabledJSON), string(modelsJSON), now, now)
 	if err != nil {
 		responseJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
 		return
@@ -133,7 +135,7 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 		"linked":     true,
 		"endpointId": linkedEndpointID,
 		"baseUrl":    s.linkBaseURL(),
-		"models":     models,
+		"models":     allModels,
 	})
 }
 
@@ -171,19 +173,30 @@ func (s *Service) syncLinkedEndpointModels(ctx context.Context) {
 		return
 	}
 	defer db.Close()
-	disabled := s.Settings().DisabledModels
-	if disabled == nil {
-		disabled = []string{}
-	}
+	allModels := s.allModelIDs()
+	models := s.enabledModelIDs()
+	disabled := modelwhitelist.Subtract(allModels, models)
 	disabledPayload, _ := json.Marshal(disabled)
-	modelsPayload, _ := json.Marshal(s.enabledModelIDs())
+	modelsPayload, _ := json.Marshal(allModels)
+	enabledPayload, _ := json.Marshal(models)
 	_, _ = db.ExecContext(ctx, `
-		UPDATE modelhub_endpoints SET models = ?, disabled_models = ?, model_names = '{}' WHERE id = ?`,
-		string(modelsPayload), string(disabledPayload), linkedEndpointID)
+		UPDATE modelhub_endpoints SET models = ?, disabled_models = ?, enabled_models = ?, model_names = '{}' WHERE id = ?`,
+		string(modelsPayload), string(disabledPayload), string(enabledPayload), linkedEndpointID)
+}
+
+// allModelIDs 返回对外（带前缀）的完整模型目录 ID 列表。
+func (s *Service) allModelIDs() []string {
+	models := s.catalog()
+	out := make([]string, 0, len(models))
+	for _, m := range models {
+		out = append(out, s.prefixModel(m.ID))
+	}
+	return out
 }
 
 // ReconcileLinkedEndpoint 在启动时按当前启用名单对账已接入端点的 models 列。
 func (s *Service) ReconcileLinkedEndpoint(ctx context.Context) {
+	s.ensureModelWhitelist(ctx)
 	s.syncLinkedEndpointModels(ctx)
 }
 
@@ -197,6 +210,7 @@ func ensureModelHubEndpointsTable(ctx context.Context, db *sql.DB) error {
 			api_key TEXT NOT NULL,
 			headers TEXT,
 			disabled_models TEXT,
+			enabled_models TEXT,
 			proxy_pool TEXT,
 			proxy_batches TEXT,
 			auto_switch INTEGER DEFAULT 0,
@@ -219,5 +233,10 @@ func ensureModelHubEndpointsTable(ctx context.Context, db *sql.DB) error {
 			proxy_pool_id TEXT,
 			plugin_id TEXT
 		)`)
-	return err
+	if err != nil {
+		return err
+	}
+	// 兼容旧库：CREATE TABLE IF NOT EXISTS 不会补新列。
+	_, _ = db.ExecContext(ctx, `ALTER TABLE modelhub_endpoints ADD COLUMN enabled_models TEXT`)
+	return nil
 }

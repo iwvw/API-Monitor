@@ -797,7 +797,11 @@ export function WorkBuddyPlugin() {
   // 把刚做的启停覆盖掉（现象：开关存不住、刷新后回到之前的状态）。
   const applyModels = next => {
     setModels(next);
-    setSettings(s => (s ? { ...s, disabledModels: next.filter(m => !m.enabled).map(m => m.id) } : s));
+    setSettings(s => (s ? {
+      ...s,
+      enabledModels: next.filter(m => m.enabled).map(m => m.id),
+      disabledModels: next.filter(m => !m.enabled).map(m => m.id),
+    } : s));
   };
 
   const toggleModel = async (model, enabled) => {

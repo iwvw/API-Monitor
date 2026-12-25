@@ -72,10 +72,7 @@ func (s *Service) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	disabled := map[string]bool{}
-	for _, d := range s.Settings().DisabledModels {
-		disabled[d] = true
-	}
+	enabled := effectiveEnabledFromCatalog(s.Settings(), models)
 	ids := make([]string, 0, len(models))
 	for id := range models {
 		ids = append(ids, id)
@@ -83,7 +80,7 @@ func (s *Service) handleOpenAIModels(w http.ResponseWriter, r *http.Request) {
 	sort.Strings(ids)
 	data := make([]map[string]interface{}, 0, len(ids))
 	for _, id := range ids {
-		if disabled[id] {
+		if !enabled[id] {
 			continue
 		}
 		outID := id

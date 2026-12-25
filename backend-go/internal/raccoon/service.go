@@ -48,8 +48,11 @@ type Settings struct {
 	ModelPrefix string `json:"modelPrefix,omitempty"`
 	// ProxyPoolID 引用独立代理池插件的池；为空表示直连。
 	ProxyPoolID string `json:"proxyPoolId,omitempty"`
-	// DisabledModels 被停用的模型（对外名，含前缀）。
+	// DisabledModels 是旧黑名单字段，保留兼容；启停判定以 EnabledModels 为准。
 	DisabledModels []string `json:"disabledModels"`
+	// EnabledModels 是模型启用白名单（对外名，含前缀）。nil 表示尚未初始化，
+	// 首次拿到目录时生成并持久化；空数组表示全部停用。
+	EnabledModels []string `json:"enabledModels"`
 	// AccountStrategy 是多账号选号策略：first（默认）/ round-robin / least-used。
 	AccountStrategy string `json:"accountStrategy"`
 	// AutoCheckin 是每日自动签到开关（站点时区 9 点与 21 点各一次）。
@@ -239,6 +242,9 @@ func (s *Service) loadSettings(ctx context.Context, db *sql.DB) {
 	if cfg.DisabledModels == nil {
 		cfg.DisabledModels = []string{}
 	}
+	if cfg.EnabledModels != nil {
+		cfg.EnabledModels = normalizeEnabledModels(cfg.EnabledModels)
+	}
 	if cfg.Accounts == nil {
 		cfg.Accounts = []Account{}
 	}
@@ -255,6 +261,9 @@ func (s *Service) Settings() Settings {
 	defer s.mu.RUnlock()
 	out := s.settings
 	out.DisabledModels = append([]string(nil), s.settings.DisabledModels...)
+	if s.settings.EnabledModels != nil {
+		out.EnabledModels = append([]string{}, s.settings.EnabledModels...)
+	}
 	out.Accounts = make([]Account, len(s.settings.Accounts))
 	copy(out.Accounts, s.settings.Accounts)
 	for i := range out.Accounts {
@@ -292,9 +301,19 @@ func (s *Service) SaveSettings(ctx context.Context, next Settings) error {
 	next.AccountStrategy = normalizeStrategy(next.AccountStrategy)
 	s.mu.RLock()
 	oldPrefix := s.settings.ModelPrefix
+	currentEnabled := s.settings.EnabledModels
 	s.mu.RUnlock()
+	if next.EnabledModels == nil && currentEnabled != nil {
+		next.EnabledModels = append([]string{}, currentEnabled...)
+	}
+	if next.EnabledModels != nil {
+		next.EnabledModels = normalizeEnabledModels(next.EnabledModels)
+	}
 	if next.ModelPrefix != oldPrefix {
 		next.DisabledModels = remapNamespaceList(next.DisabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix)
+		if next.EnabledModels != nil {
+			next.EnabledModels = normalizeEnabledModels(remapNamespaceList(next.EnabledModels, next.ModelPrefix, next.ModelPrefix, oldPrefix))
+		}
 	}
 
 	db, err := s.open(ctx)
@@ -622,6 +641,7 @@ func (s *Service) handleSettings(w http.ResponseWriter, r *http.Request) {
 		current := s.Settings()
 		body.Accounts = current.Accounts
 		body.DisabledModels = current.DisabledModels
+		body.EnabledModels = current.EnabledModels
 		if err := s.SaveSettings(r.Context(), body); err != nil {
 			responseJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "error": err.Error()})
 			return
@@ -647,6 +667,7 @@ func (s *Service) publicSettings() map[string]interface{} {
 		"modelPrefix":     st.ModelPrefix,
 		"proxyPoolId":     st.ProxyPoolID,
 		"disabledModels":  st.DisabledModels,
+		"enabledModels":   st.EnabledModels,
 		"accountStrategy": normalizeStrategy(st.AccountStrategy),
 		"autoCheckin":     st.AutoCheckin,
 		"accounts":        views,

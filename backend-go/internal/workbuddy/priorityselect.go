@@ -180,6 +180,7 @@ func (s *Service) computeModelPriorityTier(ctx context.Context, acc Account, mod
 	if stale {
 		if merged, fetched := s.refreshCatalogs(ctx); merged != nil {
 			s.storeCatalogSnapshot(merged, fetched)
+			s.initModelWhitelist(ctx, merged)
 			sets = fetched
 		}
 	}

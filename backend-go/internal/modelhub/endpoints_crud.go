@@ -111,7 +111,7 @@ func (s *Service) listEndpoints(w http.ResponseWriter, r *http.Request) {
 	}
 	defer db.Close()
 
-	rows, err := db.QueryContext(ctx, "SELECT id, name, base_url, api_key, api_keys, headers, disabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, models_url, created_at, last_used, last_checked, model_mappings, model_names, sort_order, priority, weight, key_retry_rounds, plugin_id, proxy_pool_id, upstream_type, key_strategy, key_cooldown_seconds FROM modelhub_endpoints ORDER BY priority DESC, weight DESC, sort_order ASC, created_at ASC")
+	rows, err := db.QueryContext(ctx, "SELECT id, name, base_url, api_key, api_keys, headers, disabled_models, enabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, models_url, created_at, last_used, last_checked, model_mappings, model_names, sort_order, priority, weight, key_retry_rounds, plugin_id, proxy_pool_id, upstream_type, key_strategy, key_cooldown_seconds FROM modelhub_endpoints ORDER BY priority DESC, weight DESC, sort_order ASC, created_at ASC")
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -121,11 +121,11 @@ func (s *Service) listEndpoints(w http.ResponseWriter, r *http.Request) {
 	endpoints := []endpointView{}
 	for rows.Next() {
 		var ep Endpoint
-		var headersRaw, modelsRaw, disabledRaw, proxyRaw, batchesRaw, mappingsRaw, modelNamesRaw, protocolRaw, apiKeysRaw, pricingRaw, modelsUrlRaw, pluginIDRaw, proxyPoolIDRaw, upstreamTypeRaw, keyStrategyRaw sql.NullString
+		var headersRaw, modelsRaw, disabledRaw, enabledRaw, proxyRaw, batchesRaw, mappingsRaw, modelNamesRaw, protocolRaw, apiKeysRaw, pricingRaw, modelsUrlRaw, pluginIDRaw, proxyPoolIDRaw, upstreamTypeRaw, keyStrategyRaw sql.NullString
 		var created, used, checked sql.NullString
 		var enabledInt, autoSwitchInt, proxyEnabledInt, forceProxyInt, rateLimitRetryInt, rateLimitRetryWaitSeconds, sortOrder, priority, weight, keyRetryRounds, keyCooldownSeconds int
 
-		err := rows.Scan(&ep.ID, &ep.Name, &ep.BaseURL, &ep.APIKey, &apiKeysRaw, &headersRaw, &disabledRaw, &proxyRaw, &batchesRaw, &autoSwitchInt, &proxyEnabledInt, &forceProxyInt, &rateLimitRetryInt, &rateLimitRetryWaitSeconds, &protocolRaw, &ep.Status, &enabledInt, &modelsRaw, &pricingRaw, &modelsUrlRaw, &created, &used, &checked, &mappingsRaw, &modelNamesRaw, &sortOrder, &priority, &weight, &keyRetryRounds, &pluginIDRaw, &proxyPoolIDRaw, &upstreamTypeRaw, &keyStrategyRaw, &keyCooldownSeconds)
+		err := rows.Scan(&ep.ID, &ep.Name, &ep.BaseURL, &ep.APIKey, &apiKeysRaw, &headersRaw, &disabledRaw, &enabledRaw, &proxyRaw, &batchesRaw, &autoSwitchInt, &proxyEnabledInt, &forceProxyInt, &rateLimitRetryInt, &rateLimitRetryWaitSeconds, &protocolRaw, &ep.Status, &enabledInt, &modelsRaw, &pricingRaw, &modelsUrlRaw, &created, &used, &checked, &mappingsRaw, &modelNamesRaw, &sortOrder, &priority, &weight, &keyRetryRounds, &pluginIDRaw, &proxyPoolIDRaw, &upstreamTypeRaw, &keyStrategyRaw, &keyCooldownSeconds)
 		if err != nil {
 			response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
@@ -189,6 +189,8 @@ func (s *Service) listEndpoints(w http.ResponseWriter, r *http.Request) {
 		if disabledRaw.Valid && disabledRaw.String != "" {
 			_ = json.Unmarshal([]byte(disabledRaw.String), &ep.DisabledModels)
 		}
+		ep.EnabledModels = endpointWhitelist(ep.Models, enabledRaw, disabledRaw)
+		ep.DisabledModels = endpointDisabledView(ep.Models, ep.EnabledModels, enabledRaw, disabledRaw)
 		ep.ProxyPool = []string{}
 		if proxyRaw.Valid && proxyRaw.String != "" {
 			_ = json.Unmarshal([]byte(proxyRaw.String), &ep.ProxyPool)
@@ -347,10 +349,16 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proxyPoolID := strings.TrimSpace(req.ProxyPoolID)
+	var enabledModelsVal interface{}
+	resEnabledModels := []string{}
+	if len(modelsList) > 0 {
+		resEnabledModels = normalizeModelList(modelsList)
+		enabledModelsVal = endpointWhitelistJSON(resEnabledModels)
+	}
 	_, err = db.ExecContext(ctx, `
-		INSERT INTO modelhub_endpoints (id, name, base_url, models_url, api_key, api_keys, headers, disabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, model_metadata, created_at, last_checked, sort_order, proxy_pool_id, key_retry_rounds, upstream_type, key_strategy, key_cooldown_seconds)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, req.Name, normalizedURL, strings.TrimSpace(req.ModelsURL), encryptedKey, encryptedAPIKeys, string(headersJSON), "[]", string(proxyJSON), string(batchesJSON), autoSwitchInt, boolToInt(req.ProxyEnabled), boolToInt(req.ForceProxy), rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, 1, string(modelsJSON), string(pricingJSON), string(metadataJSON), createdAt, lastCheckedVal, time.Now().UnixMilli(), proxyPoolID, keyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds)
+		INSERT INTO modelhub_endpoints (id, name, base_url, models_url, api_key, api_keys, headers, disabled_models, enabled_models, proxy_pool, proxy_batches, auto_switch, proxy_enabled, force_proxy, rate_limit_retry_enabled, rate_limit_retry_wait_seconds, protocol, status, enabled, models, pricing, model_metadata, created_at, last_checked, sort_order, proxy_pool_id, key_retry_rounds, upstream_type, key_strategy, key_cooldown_seconds)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, req.Name, normalizedURL, strings.TrimSpace(req.ModelsURL), encryptedKey, encryptedAPIKeys, string(headersJSON), "[]", enabledModelsVal, string(proxyJSON), string(batchesJSON), autoSwitchInt, boolToInt(req.ProxyEnabled), boolToInt(req.ForceProxy), rateLimitRetryInt, rateLimitRetryWaitSeconds, protocol, status, 1, string(modelsJSON), string(pricingJSON), string(metadataJSON), createdAt, lastCheckedVal, time.Now().UnixMilli(), proxyPoolID, keyRetryRounds, upstreamType, keyStrategy, keyCooldownSeconds)
 	if err != nil {
 		response.JSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -386,6 +394,8 @@ func (s *Service) createEndpoint(w http.ResponseWriter, r *http.Request) {
 		Status:                    status,
 		Enabled:                   true,
 		Models:                    modelsList,
+		EnabledModels:             resEnabledModels,
+		DisabledModels:            []string{},
 		Pricing:                   pricing,
 		CreatedAt:                 createdAt,
 		LastChecked:               checkedStr,
