@@ -237,6 +237,69 @@ pub fn project_v2_turn_skeleton_values(messages: &[Value]) -> Vec<Value> {
     out
 }
 
+const OUTLINE_TITLE_MAX_CHARS: usize = 80;
+
+fn truncate_outline_title(value: &str) -> String {
+    if value.chars().count() <= OUTLINE_TITLE_MAX_CHARS {
+        return value.to_string();
+    }
+    let mut short: String = value.chars().take(OUTLINE_TITLE_MAX_CHARS).collect();
+    short.push('\u{2026}');
+    short
+}
+
+fn first_line_outline_title(text: &str) -> Option<String> {
+    let first_line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let normalized = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    Some(truncate_outline_title(&normalized))
+}
+
+/// 大纲投影：每轮只留用户消息 id、标题与创建时间。
+///
+/// 客户端侧边轴只消费这三项；骨架里的回复正文、附件元信息与过程计数都不需要。
+pub fn project_v2_outline_messages(messages: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for message in messages {
+        let Value::Object(obj) = message else {
+            continue;
+        };
+        if obj.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let summary_title = obj
+            .get("summary")
+            .and_then(Value::as_object)
+            .and_then(|summary| summary.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(|title| truncate_outline_title(&title.split_whitespace().collect::<Vec<_>>().join(" ")));
+        let title = summary_title
+            .or_else(|| obj.get("text").and_then(Value::as_str).and_then(first_line_outline_title));
+        let Some(title) = title else {
+            continue;
+        };
+        let created = obj
+            .get("time")
+            .and_then(|time| time.get("created"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.push(serde_json::json!({
+            "type": "turn-outline",
+            "id": id,
+            "title": title,
+            "createdAt": created,
+        }));
+    }
+    out
+}
+
 pub fn slim_v2_messages_for_skeleton(messages: Vec<Value>) -> Vec<Value> {
     messages.into_iter().map(slim_v2_message_for_skeleton).collect()
 }
@@ -2557,6 +2620,29 @@ mod tests {
     }
 
     #[test]
+    fn outline_projection_keeps_only_user_anchor_title_and_time() {
+        let messages = vec![
+            json!({ "type": "user", "id": "u1", "time": { "created": 10 }, "text": "  第一行   标题 \n第二行" }),
+            json!({ "type": "assistant", "id": "a1", "content": [] }),
+            json!({ "type": "user", "id": "u2", "time": { "created": 20 }, "text": "正文", "summary": { "title": "摘要标题" } }),
+            json!({ "type": "user", "id": "u3", "time": { "created": 30 }, "text": "   \n  " }),
+            json!({ "type": "user", "id": "u4", "time": { "created": 40 }, "text": "x".repeat(100) }),
+        ];
+        let out = project_v2_outline_messages(&messages);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0]["type"], "turn-outline");
+        assert_eq!(out[0]["id"], "u1");
+        assert_eq!(out[0]["title"], "第一行 标题");
+        assert_eq!(out[0]["createdAt"], 10);
+        assert_eq!(out[1]["id"], "u2");
+        assert_eq!(out[1]["title"], "摘要标题");
+        assert_eq!(out[2]["id"], "u4");
+        let title = out[2]["title"].as_str().unwrap();
+        assert_eq!(title.chars().count(), 81);
+        assert!(title.ends_with('\u{2026}'));
+    }
+
+    #[test]
     #[ignore]
     fn bench_projection_pipeline() {
         use std::time::Instant;
@@ -2622,7 +2708,7 @@ mod tests {
         let raw_skeleton_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         let started = Instant::now();
-        let slimmed = slim_v2_messages_for_skeleton(messages);
+        let slimmed = slim_v2_messages_for_skeleton(messages.clone());
         let slim_ms = started.elapsed().as_secs_f64() * 1000.0;
         let slim_bytes = serde_json::to_vec(&slimmed).unwrap().len();
         let started = Instant::now();
@@ -2634,8 +2720,13 @@ mod tests {
         let turn_bytes = serde_json::to_vec(&turn_projected).unwrap().len();
         let turn_ms = started.elapsed().as_secs_f64() * 1000.0;
 
+        let started = Instant::now();
+        let outline_projected = project_v2_outline_messages(&messages);
+        let outline_bytes = serde_json::to_vec(&outline_projected).unwrap().len();
+        let outline_ms = started.elapsed().as_secs_f64() * 1000.0;
+
         println!(
-            "messages={} raw={:.2}MB full={:.2}MB/{:.1}ms raw_skeleton={:.2}MB({}B)/{:.1}ms slim={:.2}MB/{:.1}ms slim_skeleton={:.2}MB({}B)/{:.1}ms turn={:.2}MB/{:.1}ms",
+            "messages={} raw={:.2}MB full={:.2}MB/{:.1}ms raw_skeleton={:.2}MB({}B)/{:.1}ms slim={:.2}MB/{:.1}ms slim_skeleton={:.2}MB({}B)/{:.1}ms outline={:.2}MB({}B)/{:.1}ms turn={:.2}MB/{:.1}ms",
             message_count,
             raw_bytes as f64 / 1e6,
             full.len() as f64 / 1e6,
@@ -2648,6 +2739,9 @@ mod tests {
             slim_skeleton.len() as f64 / 1e6,
             slim_skeleton.len(),
             slim_skeleton_ms,
+            outline_bytes as f64 / 1e6,
+            outline_bytes,
+            outline_ms,
             turn_bytes as f64 / 1e6,
             turn_ms
         );

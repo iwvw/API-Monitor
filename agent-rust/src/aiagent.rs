@@ -8,7 +8,9 @@
 use bytes::Bytes;
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use serde::Deserialize;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -968,12 +970,14 @@ struct LightweightRequest {
 enum ProjectionMode {
     Full,
     Skeleton,
+    Outline,
     Turn,
 }
 
 fn projection_header(mode: ProjectionMode) -> &'static str {
     match mode {
         ProjectionMode::Skeleton => "skeleton",
+        ProjectionMode::Outline => "outline",
         ProjectionMode::Turn => "turn",
         ProjectionMode::Full => "1",
     }
@@ -1010,6 +1014,8 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
                 let v = value.trim();
                 if v.eq_ignore_ascii_case("skeleton") {
                     mode = Some(ProjectionMode::Skeleton);
+                } else if v.eq_ignore_ascii_case("outline") {
+                    mode = Some(ProjectionMode::Outline);
                 } else if v.eq_ignore_ascii_case("turn") {
                     mode = Some(ProjectionMode::Turn);
                 } else if v == "1" || v.eq_ignore_ascii_case("true") {
@@ -1413,7 +1419,10 @@ async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> 
                 200,
                 "application/json",
                 br#"{"data":[],"cursor":{}}"#,
-                &[("X-Lightweight", projection_header(request.mode))],
+                &[
+                    ("X-Lightweight", projection_header(request.mode)),
+                    ("X-Lightweight-Capabilities", "outline,turn"),
+                ],
             ));
         }
         return handle_v2_lightweight_request(
@@ -1485,6 +1494,137 @@ const V2_SKELETON_BOUNDARY_MAX_PAGES: usize = 4;
 const V2_TURN_DEFAULT_PAGES: usize = 10;
 /// 按轮过程投影最多翻页数，防止病态轮次无限回源。
 const V2_TURN_MAX_PAGES: usize = 20;
+/// 历史游标页缓存时长：游标定位的是更早一侧的消息，新增消息不影响其内容。
+const V2_PAGE_CACHE_TTL: Duration = Duration::from_secs(120);
+/// 最新一页缓存时长：新消息会改变这一页，只做很短的抖动吸收。
+const V2_PAGE_CACHE_HEAD_TTL: Duration = Duration::from_secs(2);
+const V2_PAGE_CACHE_MAX_ENTRIES: usize = 64;
+const V2_PAGE_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct V2PageCacheKey {
+    port: u16,
+    session_id: String,
+    cursor: Option<String>,
+}
+
+struct CachedV2Page {
+    data: V2PageData,
+    bytes: usize,
+    expires_at: Instant,
+    last_used: u64,
+}
+
+struct V2PageCache {
+    entries: HashMap<V2PageCacheKey, CachedV2Page>,
+    total_bytes: usize,
+    clock: u64,
+}
+
+impl V2PageCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            clock: 0,
+        }
+    }
+
+    fn get(&mut self, key: &V2PageCacheKey) -> Option<V2PageData> {
+        let now = Instant::now();
+        let expired = self
+            .entries
+            .get(key)
+            .map_or(false, |entry| now >= entry.expires_at);
+        if expired {
+            self.remove(key);
+            return None;
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = clock;
+        Some(entry.data.clone())
+    }
+
+    fn put(&mut self, key: V2PageCacheKey, data: V2PageData, bytes: usize, ttl: Duration) {
+        if bytes > V2_PAGE_CACHE_MAX_BYTES {
+            return;
+        }
+        self.remove(&key);
+        while !self.entries.is_empty()
+            && (self.entries.len() >= V2_PAGE_CACHE_MAX_ENTRIES
+                || self.total_bytes + bytes > V2_PAGE_CACHE_MAX_BYTES)
+        {
+            self.evict_oldest();
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        self.total_bytes += bytes;
+        self.entries.insert(
+            key,
+            CachedV2Page {
+                data,
+                bytes,
+                expires_at: Instant::now() + ttl,
+                last_used: clock,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &V2PageCacheKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        }
+    }
+
+    fn evict_oldest(&mut self) {
+        let mut oldest_key: Option<V2PageCacheKey> = None;
+        let mut oldest_used = u64::MAX;
+        for (key, entry) in &self.entries {
+            if entry.last_used < oldest_used {
+                oldest_used = entry.last_used;
+                oldest_key = Some(key.clone());
+            }
+        }
+        if let Some(key) = oldest_key {
+            self.remove(&key);
+        }
+    }
+}
+
+fn v2_page_cache() -> &'static Mutex<V2PageCache> {
+    static CACHE: OnceLock<Mutex<V2PageCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(V2PageCache::new()))
+}
+
+fn v2_page_cache_lock() -> MutexGuard<'static, V2PageCache> {
+    v2_page_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+type V2PageFlight = tokio::sync::Mutex<()>;
+
+fn v2_page_flights() -> &'static Mutex<HashMap<V2PageCacheKey, Weak<V2PageFlight>>> {
+    static FLIGHTS: OnceLock<Mutex<HashMap<V2PageCacheKey, Weak<V2PageFlight>>>> = OnceLock::new();
+    FLIGHTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn acquire_v2_page_flight(key: &V2PageCacheKey) -> Arc<V2PageFlight> {
+    let mut flights = v2_page_flights()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = flights.get(key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    if flights.len() >= 128 {
+        flights.retain(|_, weak| weak.strong_count() > 0);
+    }
+    let flight = Arc::new(V2PageFlight::new(()));
+    flights.insert(key.clone(), Arc::downgrade(&flight));
+    flight
+}
 
 /// v2：内部按 cursor 翻页取全整段会话，逐页投影，拼成单个轻量响应。
 ///
@@ -1519,7 +1659,7 @@ async fn handle_v2_lightweight_request(
     let mut pages = 0usize;
     // 骨架首屏只要最近若干页；Full 档保持「一次取全」的旧语义。
     let page_budget = match mode {
-        ProjectionMode::Skeleton => page_budget_override
+        ProjectionMode::Skeleton | ProjectionMode::Outline => page_budget_override
             .unwrap_or(V2_SKELETON_FIRST_SCREEN_PAGES)
             .clamp(1, V2_SKELETON_MAX_PAGES),
         ProjectionMode::Full => V2_MESSAGE_MAX_PAGES,
@@ -1547,6 +1687,9 @@ async fn handle_v2_lightweight_request(
                 crate::aiagent_projection::slim_v2_messages_for_skeleton(items)
             }
             ProjectionMode::Turn => unreachable!(),
+            ProjectionMode::Outline => {
+                crate::aiagent_projection::project_v2_outline_messages(&items)
+            }
         };
         collected.extend(items);
         cursor = next_cursor;
@@ -1568,7 +1711,7 @@ async fn handle_v2_lightweight_request(
      * 起点或到达最早。代价是最多多翻几页，换来的是「上滑看到的每一轮都完整」。
      */
     let mut boundary_pages = 0usize;
-    while cursor.is_some() && !collected.is_empty() {
+    while mode != ProjectionMode::Outline && cursor.is_some() && !collected.is_empty() {
         let oldest_is_user = collected
             .last()
             .and_then(|m| m.get("type"))
@@ -1598,6 +1741,9 @@ async fn handle_v2_lightweight_request(
                     ProjectionMode::Skeleton => {
                         crate::aiagent_projection::slim_v2_messages_for_skeleton(items)
                     }
+                    ProjectionMode::Outline => {
+                        crate::aiagent_projection::project_v2_outline_messages(&items)
+                    }
                     ProjectionMode::Turn => unreachable!(),
                 };
                 collected.extend(items);
@@ -1624,6 +1770,10 @@ async fn handle_v2_lightweight_request(
             let skeleton =
                 crate::aiagent_projection::project_v2_turn_skeleton_values(&collected);
             (serde_json::Value::Array(skeleton), "skeleton")
+        }
+        ProjectionMode::Outline => {
+            collected.reverse();
+            (serde_json::Value::Array(collected), "outline")
         }
         ProjectionMode::Full => (serde_json::Value::Array(collected), "1"),
         ProjectionMode::Turn => unreachable!(),
@@ -1749,6 +1899,7 @@ struct V2MessageCursor {
     next: Option<String>,
 }
 
+#[derive(Clone)]
 struct V2PageData {
     items: Vec<serde_json::Value>,
     next_cursor: Option<String>,
@@ -1768,13 +1919,25 @@ async fn fetch_v2_page(
     authorization: Option<&str>,
     cursor: Option<&str>,
 ) -> Result<V2PageResult, String> {
+    let cache_key = V2PageCacheKey {
+        port,
+        session_id: session_id.to_string(),
+        cursor: cursor.map(str::to_string),
+    };
+    let cursor_owned = cache_key.cursor.clone();
+    if let Some(data) = v2_page_cache_lock().get(&cache_key) {
+        return Ok(V2PageResult::Success(data));
+    }
+    let flight = acquire_v2_page_flight(&cache_key);
+    let _flight_guard = flight.lock().await;
+    if let Some(data) = v2_page_cache_lock().get(&cache_key) {
+        return Ok(V2PageResult::Success(data));
+    }
     let mut url = format!(
         "http://127.0.0.1:{}/api/session/{}/message?limit={}",
-        port,
-        session_id,
-        V2_MESSAGE_PAGE_LIMIT
+        port, session_id, V2_MESSAGE_PAGE_LIMIT
     );
-    match cursor {
+    match cursor_owned.as_deref() {
         Some(c) => {
             url.push_str("&cursor=");
             url.push_str(&urlencoding(c));
@@ -1806,10 +1969,17 @@ async fn fetch_v2_page(
     let parsed: V2MessagePageEnvelope =
         serde_json::from_slice(&body).map_err(|err| format!("解析 v2 响应失败: {}", err))?;
     let next_cursor = parsed.cursor.and_then(|cursor| cursor.next);
-    Ok(V2PageResult::Success(V2PageData {
+    let data = V2PageData {
         items: parsed.data,
         next_cursor,
-    }))
+    };
+    let ttl = if cursor_owned.is_none() {
+        V2_PAGE_CACHE_HEAD_TTL
+    } else {
+        V2_PAGE_CACHE_TTL
+    };
+    v2_page_cache_lock().put(cache_key, data.clone(), body.len(), ttl);
+    Ok(V2PageResult::Success(data))
 }
 
 /// 从 v2 路径 `/api/session/<id>/message` 取出 session id；非该形状返回 None。
@@ -1976,10 +2146,11 @@ fn agent_port_stream_url(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_http_response, extract_token, handle_keepalive_request, handle_reuse_request,
-        handle_v2_lightweight_request, listening_pid, match_process, parse_keepalive_request,
-        parse_lightweight_request, probe, process_resources, read_request_body, redact_secrets,
-        urlencoding, v2_session_id, KEEPALIVE_BODY_MAX, ProjectionMode,
+        build_http_response, extract_token, handle_keepalive_request, handle_lightweight_request,
+        handle_reuse_request, handle_v2_lightweight_request, listening_pid, match_process,
+        parse_keepalive_request, parse_lightweight_request, probe, process_resources,
+        read_request_body, redact_secrets, urlencoding, v2_session_id, KEEPALIVE_BODY_MAX,
+        LightweightRequest, ProjectionMode,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -2132,8 +2303,24 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\n\r\n";
         assert!(req.probe, "limit=1 应被识别为能力探测");
     }
 
+    #[test]
+    fn matches_v2_outline_projection_request() {
+        let head = b"GET /api/session/ses_v2/message?limit=200&pages=60 HTTP/1.1\r\n\
+Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
+        let req = parse_lightweight_request(head).expect("outline 档应命中");
+        assert!(matches!(req.mode, ProjectionMode::Outline));
+        assert!(!req.probe);
+    }
+
     async fn serve_mock_opencode(
         responses: Vec<(u16, String)>,
+    ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
+        serve_mock_opencode_delayed(responses, Duration::ZERO).await
+    }
+
+    async fn serve_mock_opencode_delayed(
+        responses: Vec<(u16, String)>,
+        delay: Duration,
     ) -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2158,6 +2345,9 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\n\r\n";
                     .unwrap_or("")
                     .to_string();
                 paths.push(path);
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let reason = if status == 200 { "OK" } else { "Error" };
                 let resp = format!(
                     "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2258,6 +2448,332 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\n\r\n";
         assert_eq!(paths.len(), 2);
         assert!(paths[0].contains("cursor=cursor_next"), "首请求路径: {}", paths[0]);
         assert!(paths[1].contains("cursor=cursor_p2"), "次请求路径: {}", paths[1]);
+    }
+
+    #[tokio::test]
+    async fn v2_outline_projection_skips_boundary_pages_and_returns_ascending_entries() {
+        let page1 = serde_json::json!({
+            "data": [
+                { "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "回复2" }] },
+                { "type": "user", "id": "msg_u2", "time": { "created": 2000 }, "text": "第二个问题" },
+                { "type": "assistant", "id": "a1", "content": [{ "type": "text", "text": "回复1" }] }
+            ],
+            "cursor": { "next": "cursor_o2" }
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [
+                { "type": "user", "id": "msg_u1", "time": { "created": 1000 }, "text": " 第一个问题 \n补充" },
+                { "type": "assistant", "id": "a0", "content": [{ "type": "text", "text": "回复0" }] }
+            ],
+            "cursor": { "next": "cursor_o3" }
+        })
+        .to_string();
+        let (port, server) = serve_mock_opencode(vec![(200, page1), (200, page2)]).await;
+
+        let response = handle_v2_lightweight_request(
+            port,
+            "ses_outline",
+            None,
+            ProjectionMode::Outline,
+            None,
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        let (head, body) = split_http_response(&response);
+        assert!(head.contains("X-Lightweight: outline"), "应回填 outline 响应头: {head}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let data = parsed["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0]["type"], "turn-outline");
+        assert_eq!(data[0]["id"], "msg_u1");
+        assert_eq!(data[0]["title"], "第一个问题");
+        assert_eq!(data[0]["createdAt"], 1000);
+        assert_eq!(data[1]["id"], "msg_u2");
+        assert_eq!(parsed["cursor"]["next"], "cursor_o3");
+
+        let paths = server.await.unwrap();
+        assert_eq!(paths.len(), 2, "outline 档不应为轮次边界额外多翻页");
+        assert!(paths[0].contains("order=desc"), "首请求路径: {}", paths[0]);
+        assert!(paths[1].contains("cursor=cursor_o2"), "次请求路径: {}", paths[1]);
+    }
+
+    #[tokio::test]
+    async fn v2_probe_response_advertises_outline_and_turn_capabilities() {
+        let request = LightweightRequest {
+            path: "/api/session/ses_caps/message?limit=1".to_string(),
+            authorization: None,
+            mode: ProjectionMode::Skeleton,
+            probe: true,
+        };
+        let response = handle_lightweight_request(0, &request).await.unwrap();
+        let (head, _) = split_http_response(&response);
+        assert!(head.contains("X-Lightweight: skeleton"), "响应头: {head}");
+        assert!(
+            head.contains("X-Lightweight-Capabilities: outline,turn"),
+            "探测响应应通告 outline 与 turn 能力: {head}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_page_cache_coalesces_concurrent_same_page_fetches() {
+        let page = serde_json::json!({
+            "data": [
+                { "type": "user", "id": "msg_flight_u1", "time": { "created": 1000 }, "text": "并发" }
+            ],
+            "cursor": {}
+        })
+        .to_string();
+        let (port, server) =
+            serve_mock_opencode_delayed(vec![(200, page)], Duration::from_millis(80)).await;
+
+        let (first, second) = tokio::join!(
+            handle_v2_lightweight_request(
+                port,
+                "ses_flight",
+                None,
+                ProjectionMode::Outline,
+                None,
+                Some(1),
+                None,
+            ),
+            handle_v2_lightweight_request(
+                port,
+                "ses_flight",
+                None,
+                ProjectionMode::Outline,
+                None,
+                Some(1),
+                None,
+            ),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        for response in [first, second] {
+            let (head, body) = split_http_response(&response);
+            assert!(head.contains("X-Lightweight: outline"), "响应头: {head}");
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed["data"][0]["id"], "msg_flight_u1");
+        }
+
+        let paths = server.await.unwrap();
+        assert_eq!(
+            paths.len(),
+            1,
+            "同一页的并发请求应合并成一次上游翻页: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_page_cache_reuses_pages_across_skeleton_and_turn_requests() {
+        let page1 = serde_json::json!({
+            "data": [
+                { "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "完成" }] }
+            ],
+            "cursor": { "next": "cursor_cache2" }
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [
+                {
+                    "type": "assistant", "id": "a1",
+                    "content": [{ "type": "tool", "name": "bash", "state": { "status": "completed", "content": [{ "type": "text", "text": "out" }] } }]
+                },
+                { "type": "user", "id": "msg_cache_u1", "time": { "created": 1000 }, "text": "任务" }
+            ],
+            "cursor": { "next": "cursor_cache3" }
+        })
+        .to_string();
+        let (port, server) =
+            serve_mock_opencode(vec![(200, page1), (200, page2)]).await;
+
+        let skeleton = handle_v2_lightweight_request(
+            port,
+            "ses_cache_reuse",
+            None,
+            ProjectionMode::Skeleton,
+            None,
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, body) = split_http_response(&skeleton);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["data"][0]["id"], "msg_cache_u1");
+
+        let turn = handle_v2_lightweight_request(
+            port,
+            "ses_cache_reuse",
+            None,
+            ProjectionMode::Turn,
+            None,
+            None,
+            Some("msg_cache_u1"),
+        )
+        .await
+        .unwrap();
+        let (head, body) = split_http_response(&turn);
+        assert!(head.contains("X-Lightweight: turn"), "应回填 turn 响应头: {head}");
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let data = parsed["data"].as_array().unwrap();
+        assert_eq!(data[0]["id"], "msg_cache_u1");
+        assert_eq!(data[1]["id"], "a1");
+        assert_eq!(data[2]["id"], "a2");
+
+        let paths = server.await.unwrap();
+        assert_eq!(
+            paths.len(),
+            2,
+            "按轮展开应复用骨架阶段缓存的页，而不是重新翻页: {paths:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_v2_page_cache_latency() {
+        use std::time::Instant;
+        let page1 = serde_json::json!({
+            "data": [{ "type": "assistant", "id": "a3", "content": [{ "type": "text", "text": "最后" }] }],
+            "cursor": { "next": "cursor_p2" }
+        })
+        .to_string();
+        let page2 = serde_json::json!({
+            "data": [{ "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "中段" }] }],
+            "cursor": { "next": "cursor_p3" }
+        })
+        .to_string();
+        let page3 = serde_json::json!({
+            "data": [
+                { "type": "assistant", "id": "a1", "content": [{ "type": "text", "text": "过程" }] },
+                { "type": "user", "id": "msg_u1", "time": { "created": 1000 }, "text": "任务" }
+            ],
+            "cursor": {}
+        })
+        .to_string();
+        let responses = vec![
+            (200, page1.clone()),
+            (200, page2.clone()),
+            (200, page3.clone()),
+            (200, page1),
+            (200, page2),
+            (200, page3),
+        ];
+        let delay = Duration::from_millis(80);
+        let (port, server) = serve_mock_opencode_delayed(responses, delay).await;
+
+        let started = Instant::now();
+        handle_v2_lightweight_request(
+            port,
+            "ses_bench_a",
+            None,
+            ProjectionMode::Skeleton,
+            None,
+            Some(3),
+            None,
+        )
+        .await
+        .unwrap();
+        let skeleton_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let started = Instant::now();
+        let cached_turn = handle_v2_lightweight_request(
+            port,
+            "ses_bench_a",
+            None,
+            ProjectionMode::Turn,
+            None,
+            None,
+            Some("msg_u1"),
+        )
+        .await
+        .unwrap();
+        let cached_turn_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let (_, cached_body) = split_http_response(&cached_turn);
+        let cached_ids: Vec<String> = serde_json::from_slice::<serde_json::Value>(&cached_body)
+            .unwrap()
+            .get("data")
+            .and_then(|data| data.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|item| item.get("id").and_then(|id| id.as_str()).map(str::to_string))
+            .collect();
+        assert_eq!(cached_ids, vec!["msg_u1", "a1", "a2", "a3"]);
+
+        let started = Instant::now();
+        handle_v2_lightweight_request(
+            port,
+            "ses_bench_b",
+            None,
+            ProjectionMode::Turn,
+            None,
+            None,
+            Some("msg_u1"),
+        )
+        .await
+        .unwrap();
+        let cold_turn_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        let paths = server.await.unwrap();
+        println!(
+            "page_delay={}ms upstream_requests={} skeleton_3pages={:.1}ms cached_turn={:.1}ms cold_turn={:.1}ms",
+            delay.as_millis(),
+            paths.len(),
+            skeleton_ms,
+            cached_turn_ms,
+            cold_turn_ms
+        );
+        assert_eq!(paths.len(), 6);
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn bench_v2_page_coalescing_latency() {
+        use std::time::Instant;
+        let page = serde_json::json!({
+            "data": [{ "type": "user", "id": "msg_flight_bench", "time": { "created": 1000 }, "text": "并发" }],
+            "cursor": {}
+        })
+        .to_string();
+        let delay = Duration::from_millis(80);
+        let (port, server) = serve_mock_opencode_delayed(vec![(200, page)], delay).await;
+
+        let started = Instant::now();
+        let (first, second) = tokio::join!(
+            handle_v2_lightweight_request(
+                port,
+                "ses_bench_flight",
+                None,
+                ProjectionMode::Skeleton,
+                None,
+                Some(1),
+                None,
+            ),
+            handle_v2_lightweight_request(
+                port,
+                "ses_bench_flight",
+                None,
+                ProjectionMode::Skeleton,
+                None,
+                Some(1),
+                None,
+            ),
+        );
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(first.is_ok());
+        assert!(second.is_ok());
+        let paths = server.await.unwrap();
+        let serial_baseline_ms = delay.as_secs_f64() * 1000.0 * 2.0;
+        println!(
+            "page_delay={}ms concurrent_requests=2 upstream_requests={} coalesced={:.1}ms serial_baseline={:.1}ms",
+            delay.as_millis(),
+            paths.len(),
+            elapsed_ms,
+            serial_baseline_ms
+        );
+        assert_eq!(paths.len(), 1);
     }
 
     #[tokio::test]
