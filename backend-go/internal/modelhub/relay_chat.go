@@ -15,6 +15,10 @@ import (
 	"github.com/iwvw/api-monitor/backend-go/internal/response"
 )
 
+func chatStreamCompleted(tail []byte) bool {
+	return bytes.Contains(tail, []byte("[DONE]")) || streamFinishRegex.Match(tail)
+}
+
 func (s *Service) resolveEndpointModel(ep Endpoint, requested string) (string, bool) {
 	first := ""
 	for real, alias := range ep.ModelMappings {
@@ -611,6 +615,8 @@ func (s *Service) proxyChatCompletions(w http.ResponseWriter, r *http.Request) {
 		sw := newSSEStreamWriter(w)
 		buf := make([]byte, 4096)
 		tail := make([]byte, 0, usageTailLimit)
+		streamTruncated := false
+		streamTruncatedMessage := ""
 
 		// 每次写前延长写超时，避免 http.Server.WriteTimeout 掐断长流式响应。
 		extendStreamDeadline := func() {
@@ -685,6 +691,7 @@ func (s *Service) proxyChatCompletions(w http.ResponseWriter, r *http.Request) {
 				emit(res.firstChunk)
 			}
 
+			var streamReadErr error
 			for {
 				// 上游流中段停滞保护：idle 内无数据则终止流，防止请求无限挂死。
 				n, err := readWithIdleTimeout(ctx, res.resp.Body, buf, streamIdleTimeout)
@@ -692,7 +699,20 @@ func (s *Service) proxyChatCompletions(w http.ResponseWriter, r *http.Request) {
 					emit(buf[:n])
 				}
 				if err != nil {
+					streamReadErr = err
 					break
+				}
+			}
+			upstreamCompleted := chatStreamCompleted(tail)
+			if ctx.Err() == nil && !upstreamCompleted {
+				streamTruncated = true
+				switch {
+				case errors.Is(streamReadErr, errStreamIdleTimeout):
+					streamTruncatedMessage = "upstream stream idle timeout before finish_reason"
+				case streamReadErr != nil && !errors.Is(streamReadErr, io.EOF):
+					streamTruncatedMessage = "upstream stream interrupted before finish_reason: " + streamReadErr.Error()
+				default:
+					streamTruncatedMessage = "upstream stream ended without finish_reason"
 				}
 			}
 			// 对齐 new-api：首字节后的流式中断也静默收尾，绝不向客户端报错。
@@ -732,6 +752,11 @@ func (s *Service) proxyChatCompletions(w http.ResponseWriter, r *http.Request) {
 			errInfo = &AnalyticsError{
 				Kind:    "upstream",
 				Message: fmt.Sprintf("upstream returned HTTP %d (stream)", res.resp.StatusCode),
+			}
+		} else if streamTruncated {
+			errInfo = &AnalyticsError{
+				Kind:    "upstream",
+				Message: streamTruncatedMessage,
 			}
 		}
 		s.recordAnalyticsKey(ctx, "chat.completions", selected.ID, model, res.resp.StatusCode, latencyMs, res.ttfbMs, promptTokens, completionTokens, totalTokens, cachedTokens, boolToInt(stream), boolToInt(res.lastProxy != ""), clientIP, res.egressIP, res.lastKeyIndex, string(fp), errInfo, res.realModel)

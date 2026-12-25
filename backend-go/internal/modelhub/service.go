@@ -63,6 +63,7 @@ var (
 	completionTokensRegex = regexp.MustCompile(`"completion_tokens"\s*:\s*(\d+)`)
 	totalTokensRegex      = regexp.MustCompile(`"total_tokens"\s*:\s*(\d+)`)
 	cachedTokensRegex     = regexp.MustCompile(`"cached_tokens"\s*:\s*(\d+)`)
+	streamFinishRegex     = regexp.MustCompile(`"finish_reason"\s*:\s*"[^"]+"`)
 	// Responses API 的 usage 字段名为 input_tokens/output_tokens（对应 chat 的
 	// prompt/completion），缓存与推理分开明细。流式场景 usage 出现在最后的
 	// response.completed 事件里，同样用尾部正则提取。

@@ -1068,6 +1068,8 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(res.resp.StatusCode)
 
 		sw := newSSEStreamWriter(w)
+		streamTruncated := false
+		streamTruncatedMessage := ""
 		// 每次写前延长写超时，避免 http.Server.WriteTimeout 掐断长流式响应。
 		extendStreamDeadline := func() {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(streamWriteDeadline))
@@ -1135,6 +1137,7 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 				emitChatChunk(chunk)
 			}
 		} else {
+			var streamReadErr error
 			for {
 				block, readErr := readSSEBlock(streamReader)
 				if len(block) > 0 {
@@ -1157,7 +1160,20 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if readErr != nil {
+					streamReadErr = readErr
 					break
+				}
+			}
+			upstreamCompleted := bytes.Contains(tail, []byte("[DONE]")) || bytes.Contains(tail, []byte("response.completed"))
+			if ctx.Err() == nil && !upstreamCompleted {
+				streamTruncated = true
+				switch {
+				case errors.Is(streamReadErr, errStreamIdleTimeout):
+					streamTruncatedMessage = "upstream responses stream idle timeout before completion"
+				case streamReadErr != nil && !errors.Is(streamReadErr, io.EOF):
+					streamTruncatedMessage = "upstream responses stream interrupted before completion: " + streamReadErr.Error()
+				default:
+					streamTruncatedMessage = "upstream responses stream ended without response.completed"
 				}
 			}
 		}
@@ -1217,6 +1233,11 @@ func (s *Service) proxyResponses(w http.ResponseWriter, r *http.Request) {
 			errInfo = &AnalyticsError{
 				Kind:    "upstream",
 				Message: fmt.Sprintf("upstream returned HTTP %d (stream)", res.resp.StatusCode),
+			}
+		} else if streamTruncated {
+			errInfo = &AnalyticsError{
+				Kind:    "upstream",
+				Message: streamTruncatedMessage,
 			}
 		}
 		s.recordAnalyticsKey(ctx, "responses", selected.ID, model, res.resp.StatusCode, latencyMs, res.ttfbMs, promptTokens, completionTokens, totalTokens, cachedTokens, boolToInt(stream), boolToInt(res.lastProxy != ""), clientIP, res.egressIP, res.lastKeyIndex, string(fp), errInfo, res.realModel)
