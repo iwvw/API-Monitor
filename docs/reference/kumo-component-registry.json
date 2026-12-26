@@ -7333,11 +7333,246 @@
     }
   },
   "blocks": {
+    "Artifacts": {
+      "name": "Artifacts",
+      "type": "block",
+      "description": "Artifacts component",
+      "importPath": "artifacts/artifacts",
+      "category": "Display",
+      "props": {
+        "filterTreeOnSearch": {
+          "type": "boolean",
+          "required": false,
+          "optional": true,
+          "description": "Narrow the desktop sidebar to matching paths while the file finder is open."
+        },
+        "namespace": {
+          "type": "string | readonly string[]",
+          "required": false,
+          "optional": true,
+          "description": "Omit to use the server's default. Several namespaces share one list."
+        },
+        "className": {
+          "type": "string",
+          "required": false,
+          "optional": true
+        },
+        "refreshInterval": {
+          "type": "number",
+          "required": false,
+          "optional": true,
+          "description": "Refresh visible data while the page is active. Off by default."
+        },
+        "location": {
+          "type": "ArtifactsLocation | null",
+          "required": false,
+          "optional": true,
+          "description": "Where the block is: a repository and the place in it, `{ view: \"create\" }`\nfor the create form, or `null` for the repository list. Pass it with\n`onLocationChange` to keep it in your own state or router. Left out, the\nblock keeps track itself."
+        },
+        "defaultLocation": {
+          "type": "ArtifactsLocation | null",
+          "required": false,
+          "optional": true,
+          "description": "Where an uncontrolled block starts. Default `null`, the repository list."
+        },
+        "onLocationChange": {
+          "type": "(location: ArtifactsLocation | null, details: ArtifactsNavigateDetails) => void",
+          "required": false,
+          "optional": true,
+          "description": "Called whenever the user goes somewhere else, before the block shows it.\nUse it to update your router or application state."
+        },
+        "getHref": {
+          "type": "(location: ArtifactsLocation | null) => string",
+          "required": false,
+          "optional": true,
+          "description": "Builds the URL for a location. With it, every place the block links to\nrenders as a real link (through Kumo's `LinkProvider`), so it can be\nopened in a new tab or copied. A plain click still goes through\n`onLocationChange`. Without it, links render as buttons."
+        },
+        "onCreateRepo": {
+          "type": "(input: ArtifactsCreateRepoInput) => Promise<{ name: string; }>",
+          "required": false,
+          "optional": true,
+          "description": "Shows \"New repository\". Resolve with the new repo to open it. Reject to show the error."
+        },
+        "onImportRepo": {
+          "type": "(input: ArtifactsCreateRepoInput) => Promise<{ name: string; }>",
+          "required": false,
+          "optional": true,
+          "description": "Enable importing a repository from an HTTPS remote."
+        },
+        "onForkRepo": {
+          "type": "(name: string, source: ArtifactsRepoTarget) => Promise<{ name: string; }>",
+          "required": false,
+          "optional": true,
+          "description": "Shows Fork. `name` is the new repo's, in the source's namespace. Resolve with the fork to open it."
+        },
+        "onDeleteRepo": {
+          "type": "(repo: string, target: ArtifactsRepoTarget) => Promise<void>",
+          "required": false,
+          "optional": true,
+          "description": "Shows Delete. Resolve once the repository is gone; the block goes back to the list."
+        },
+        "onCreateToken": {
+          "type": "(scope: ArtifactsTokenScope, target: ArtifactsRepoTarget) => Promise<ArtifactsNewToken>",
+          "required": false,
+          "optional": true,
+          "description": "Shows the Clone button and mints a short-lived token when the user clicks\n\"Copy clone command\". Omit when the user cannot clone the repository:\nthe clone button renders nothing without it. Mint the token on your\nserver, after checking the user may use the repo."
+        },
+        "allowWriteTokens": {
+          "type": "boolean",
+          "required": false,
+          "optional": true,
+          "description": "Mint read-write tokens in the clone popover. When `true`, cloning mints\nwith `\"write\"` scope (read & write). Default `false` (`\"read\"` scope,\nread-only)."
+        },
+        "onRevokeToken": {
+          "type": "(id: string, target: ArtifactsRepoTarget) => Promise<void>",
+          "required": false,
+          "optional": true,
+          "description": "Shows Revoke on active tokens."
+        },
+        "renderDiff": {
+          "type": "ComponentType<ArtifactsRenderDiffInput>",
+          "required": false,
+          "optional": true,
+          "description": "Draws a file's diff lines instead of the built-in viewer, such as one\nbuilt on another diff library. The block keeps drawing file headers."
+        },
+        "renderFileIcon": {
+          "type": "(path: string) => ReactNode",
+          "required": false,
+          "optional": true,
+          "description": "Renders a custom file icon for a repository path across the tree, search\nresults, file headers and diffs. Return `null`, `undefined`, or `false`\nto fall back to a matching preview's `icon` or the built-in file icon."
+        },
+        "repos": {
+          "type": "ArtifactsListLoader<ArtifactsRepo, ArtifactsReposArgs>",
+          "required": true,
+          "optional": false,
+          "description": "Search names and descriptions within the requested namespaces before paginating."
+        },
+        "repo": {
+          "type": "ArtifactsLoader<ArtifactsRepo, ArtifactsRepoTarget>",
+          "required": true,
+          "optional": false,
+          "description": "The open repository."
+        },
+        "refs": {
+          "type": "ArtifactsLoader<ArtifactsRefs, ArtifactsRepoTarget>",
+          "required": true,
+          "optional": false,
+          "description": "All branches and tags. A null default branch means no pushes yet."
+        },
+        "tree": {
+          "type": "ArtifactsLoader<readonly ArtifactsTreeEntry[], ArtifactsPathArgs>",
+          "required": true,
+          "optional": false,
+          "description": "Immediate entries and type metadata. The root path is \"\"."
+        },
+        "file": {
+          "type": "ArtifactsLoader<ArtifactsFile, ArtifactsPathArgs>",
+          "required": true,
+          "optional": false,
+          "description": "One file, including a folder’s README."
+        },
+        "paths": {
+          "type": "ArtifactsLoader<readonly string[], ArtifactsRefArgs>",
+          "required": true,
+          "optional": false,
+          "description": "Every file path at this revision. Reject incomplete results."
+        },
+        "commits": {
+          "type": "ArtifactsListLoader<ArtifactsCommit, ArtifactsRefArgs>",
+          "required": true,
+          "optional": false,
+          "description": "History, newest first. Later pages are pinned to the first page’s head."
+        },
+        "commit": {
+          "type": "ArtifactsLoader<ArtifactsCommitDetail, ArtifactsCommitArgs>",
+          "required": true,
+          "optional": false,
+          "description": "Look up the commit by hash, including the files it touched."
+        },
+        "tokens": {
+          "type": "ArtifactsListLoader<ArtifactsToken, ArtifactsRepoTarget>",
+          "required": false,
+          "optional": true,
+          "description": "Authorized token metadata. Omit when the viewer cannot list tokens."
+        },
+        "commitDiff": {
+          "type": "ArtifactsLoader<ArtifactsCommitDiff, ArtifactsCommitArgs>",
+          "required": false,
+          "optional": true,
+          "description": "Full commit diff against the first parent. Omit to show changed file paths only (via `commit`)."
+        },
+        "compare": {
+          "type": "ArtifactsLoader<ArtifactsCompareDiff, ArtifactsCompareArgs>",
+          "required": false,
+          "optional": true,
+          "description": "Compare two branches, tags, or commits. Omit to hide the compare UI."
+        }
+      },
+      "examples": [
+        "import { Artifacts, type ArtifactsProps } from \"./components/kumo/artifacts/artifacts\";\n\nfunction starterLoaders() {\n  const files = new Map([\n    [\"README.md\", \"# First repository\\n\\nOpen [config.json](config.json).\"],\n    [\"config.json\", JSON.stringify({ theme: \"light\" }, null, 2)],\n  ]);\n  const commit = {\n    hash: \"abc123456789\",\n    message: \"Add example configuration\",\n    author: { name: \"Sam\", email: \"sam@example.com\" },\n    committedAt: \"2026-12-01T12:00:00Z\",\n  };\n  const entries = [...files.keys()].map((name) => ({\n    name,\n    type: \"blob\" as const,\n  }));\n  return {\n    repos: async ({ query }) => ({\n      items: [{ name: \"docs\" }].filter((row) =>\n        row.name.includes(query.toLowerCase()),\n      ),\n    }),\n    repo: async ({ repo }) => ({ name: repo, default_branch: \"main\" }),\n    refs: async () => ({\n      defaultBranch: \"main\",\n      branches: [{ name: \"main\", hash: commit.hash }],\n      tags: [],\n    }),\n    tree: async ({ path }) => (path ? [] : entries),\n    paths: async () => [...files.keys()],\n    file: async ({ path }) => {\n      const contents = files.get(path);\n      if (contents === undefined)\n        throw Object.assign(new Error(\"File unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return { path, file: { contents } };\n    },\n    commits: async () => ({ items: [commit] }),\n    commit: async ({ hash }) => {\n      if (hash !== commit.hash)\n        throw Object.assign(new Error(\"Commit unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return {\n        commit,\n        files: entries.map(({ name }) => ({\n          path: name,\n          status: \"added\" as const,\n        })),\n      };\n    },\n  } satisfies ArtifactsProps;\n}\n\nexport default function App() {\n  return <Artifacts {...starterLoaders()} />;\n}",
+        "import { Artifacts, type ArtifactsProps } from \"./components/kumo/artifacts/artifacts\";\n\nfunction starterLoaders() {\n  const files = new Map([\n    [\"README.md\", \"# First repository\\n\\nOpen [config.json](config.json).\"],\n    [\"config.json\", JSON.stringify({ theme: \"light\" }, null, 2)],\n  ]);\n  const commit = {\n    hash: \"abc123456789\",\n    message: \"Add example configuration\",\n    author: { name: \"Sam\", email: \"sam@example.com\" },\n    committedAt: \"2026-12-01T12:00:00Z\",\n  };\n  const entries = [...files.keys()].map((name) => ({\n    name,\n    type: \"blob\" as const,\n  }));\n  return {\n    repos: async ({ query }) => ({\n      items: [{ name: \"docs\" }].filter((row) =>\n        row.name.includes(query.toLowerCase()),\n      ),\n    }),\n    repo: async ({ repo }) => ({ name: repo, default_branch: \"main\" }),\n    refs: async () => ({\n      defaultBranch: \"main\",\n      branches: [{ name: \"main\", hash: commit.hash }],\n      tags: [],\n    }),\n    tree: async ({ path }) => (path ? [] : entries),\n    paths: async () => [...files.keys()],\n    file: async ({ path }) => {\n      const contents = files.get(path);\n      if (contents === undefined)\n        throw Object.assign(new Error(\"File unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return { path, file: { contents } };\n    },\n    commits: async () => ({ items: [commit] }),\n    commit: async ({ hash }) => {\n      if (hash !== commit.hash)\n        throw Object.assign(new Error(\"Commit unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return {\n        commit,\n        files: entries.map(({ name }) => ({\n          path: name,\n          status: \"added\" as const,\n        })),\n      };\n    },\n  } satisfies ArtifactsProps;\n}\n\nexport default function App() {\n  return <Artifacts {...starterLoaders()} defaultLocation={{ repo: \"docs\" }} />;\n}",
+        "import { useEffect, useState } from \"react\";\nimport { Artifacts, formatLocation, parseLocation, type ArtifactsLocation, type ArtifactsProps } from \"./components/kumo/artifacts/artifacts\";\n\nfunction starterLoaders() {\n  const files = new Map([\n    [\"README.md\", \"# First repository\\n\\nOpen [config.json](config.json).\"],\n    [\"config.json\", JSON.stringify({ theme: \"light\" }, null, 2)],\n  ]);\n  const commit = {\n    hash: \"abc123456789\",\n    message: \"Add example configuration\",\n    author: { name: \"Sam\", email: \"sam@example.com\" },\n    committedAt: \"2026-12-01T12:00:00Z\",\n  };\n  const entries = [...files.keys()].map((name) => ({\n    name,\n    type: \"blob\" as const,\n  }));\n  return {\n    repos: async ({ query }) => ({\n      items: [{ name: \"docs\" }].filter((row) =>\n        row.name.includes(query.toLowerCase()),\n      ),\n    }),\n    repo: async ({ repo }) => ({ name: repo, default_branch: \"main\" }),\n    refs: async () => ({\n      defaultBranch: \"main\",\n      branches: [{ name: \"main\", hash: commit.hash }],\n      tags: [],\n    }),\n    tree: async ({ path }) => (path ? [] : entries),\n    paths: async () => [...files.keys()],\n    file: async ({ path }) => {\n      const contents = files.get(path);\n      if (contents === undefined)\n        throw Object.assign(new Error(\"File unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return { path, file: { contents } };\n    },\n    commits: async () => ({ items: [commit] }),\n    commit: async ({ hash }) => {\n      if (hash !== commit.hash)\n        throw Object.assign(new Error(\"Commit unavailable\"), {\n          code: \"NOT_FOUND\",\n        });\n      return {\n        commit,\n        files: entries.map(({ name }) => ({\n          path: name,\n          status: \"added\" as const,\n        })),\n      };\n    },\n  } satisfies ArtifactsProps;\n}\n\nexport default function App() {\n  const [location, setLocation] = useState<ArtifactsLocation | null>(null);\n  const [message, setMessage] = useState(\"\");\n  const [repos, setRepos] = useState([\n    { namespace: \"alpha\", name: \"guides\" },\n    { namespace: \"beta\", name: \"docs\" },\n  ]);\n  useEffect(() => {\n    const read = () => setLocation(parseLocation(window.location.hash));\n    read();\n    window.addEventListener(\"hashchange\", read);\n    return () => window.removeEventListener(\"hashchange\", read);\n  }, []);\n  return (\n    <>\n      <output>{message}</output>\n      <Artifacts\n        {...starterLoaders()}\n        namespace={[\"alpha\", \"beta\"]}\n        repos={async ({ query }) => ({\n          items: repos.filter(({ name }) =>\n            name.toLowerCase().includes(query.toLowerCase()),\n          ),\n        })}\n        repo={async ({ namespace, repo }) => ({ name: repo, namespace })}\n        onForkRepo={async (name, source) => {\n          setMessage(`Forked ${source.repo} into ${name}`);\n          setRepos((rows) => [...rows, { name, namespace: source.namespace }]);\n          return { name };\n        }}\n        location={location}\n        getHref={(next) => `#${formatLocation(next)}`}\n        onLocationChange={(next, { replace }) => {\n          const hash = `#${formatLocation(next)}`;\n          if (replace) window.history.replaceState(null, \"\", hash);\n          else window.history.pushState(null, \"\", hash);\n          setLocation(next);\n        }}\n      />\n    </>\n  );\n}"
+      ],
+      "colors": [
+        "text-kumo-default"
+      ],
+      "installCommand": "kumo add Artifacts",
+      "files": [
+        "artifacts/artifacts.tsx",
+        "artifacts/artifacts-actions.tsx",
+        "artifacts/artifacts-authors.tsx",
+        "artifacts/artifacts-code.tsx",
+        "artifacts/artifacts-commits.tsx",
+        "artifacts/artifacts-compare.tsx",
+        "artifacts/artifacts-context.tsx",
+        "artifacts/artifacts-data.ts",
+        "artifacts/artifacts-diff.tsx",
+        "artifacts/artifacts-file-glyphs.tsx",
+        "artifacts/artifacts-file-icon.tsx",
+        "artifacts/artifacts-file-tree.tsx",
+        "artifacts/artifacts-files.tsx",
+        "artifacts/artifacts-labels.tsx",
+        "artifacts/artifacts-previews.tsx",
+        "artifacts/artifacts-refs.ts",
+        "artifacts/artifacts-repo-browser.tsx",
+        "artifacts/artifacts-repo-list.tsx",
+        "artifacts/artifacts-shared.tsx",
+        "artifacts/artifacts-tokens.tsx",
+        "artifacts/artifacts-types.ts",
+        "artifacts/artifacts-utils.ts",
+        "artifacts/file-tree-model.ts",
+        "artifacts/file-tree.tsx"
+      ],
+      "dependencies": [
+        "Badge",
+        "Banner",
+        "Breadcrumbs",
+        "Button",
+        "ClipboardText",
+        "Combobox",
+        "DropdownMenu",
+        "Empty",
+        "Input",
+        "InputGroup",
+        "LayerCard",
+        "LayerDialog",
+        "Link",
+        "LinkButton",
+        "Loader",
+        "Popover",
+        "SkeletonLine",
+        "Table",
+        "Tabs",
+        "Toast",
+        "buttonVariants",
+        "useKumoToastManager"
+      ]
+    },
     "DeleteResource": {
       "name": "DeleteResource",
       "type": "block",
       "description": "DeleteResource component",
-      "importPath": "@cloudflare/kumo",
+      "importPath": "delete-resource/delete-resource",
       "category": "Other",
       "props": {
         "size": {
@@ -7406,9 +7641,9 @@
         "text-kumo-default",
         "text-kumo-subtle"
       ],
+      "installCommand": "kumo add DeleteResource",
       "files": [
-        "delete-resource/delete-resource.tsx",
-        "delete-resource/delete-resource.test.tsx"
+        "delete-resource/delete-resource.tsx"
       ],
       "dependencies": [
         "Banner",
@@ -7424,7 +7659,7 @@
       "name": "PageHeader",
       "type": "block",
       "description": "PageHeader component",
-      "importPath": "@cloudflare/kumo",
+      "importPath": "page-header/page-header",
       "category": "Layout",
       "props": {
         "spacing": {
@@ -7491,6 +7726,7 @@
         "text-kumo-default",
         "text-kumo-subtle"
       ],
+      "installCommand": "kumo add PageHeader",
       "files": [
         "page-header/page-header.tsx"
       ],
@@ -7502,7 +7738,7 @@
       "name": "ResourceListPage",
       "type": "block",
       "description": "ResourceListPage - A layout component for resource list pages",
-      "importPath": "@cloudflare/kumo",
+      "importPath": "resource-list/resource-list",
       "category": "Layout",
       "props": {
         "title": {
@@ -7543,9 +7779,9 @@
         "bg-kumo-overlay",
         "text-kumo-subtle"
       ],
+      "installCommand": "kumo add ResourceListPage",
       "files": [
-        "resource-list/resource-list.tsx",
-        "resource-list/resource-list.test.tsx"
+        "resource-list/resource-list.tsx"
       ],
       "dependencies": []
     }
@@ -7579,7 +7815,8 @@
         "LayerCard",
         "Meter",
         "Table",
-        "Text"
+        "Text",
+        "Artifacts"
       ],
       "Feedback": [
         "Banner",
@@ -7628,6 +7865,7 @@
       ]
     },
     "byName": [
+      "Artifacts",
       "Autocomplete",
       "Badge",
       "Banner",
@@ -7742,6 +7980,7 @@
         "Tooltip"
       ],
       "block": [
+        "Artifacts",
         "DeleteResource",
         "PageHeader",
         "ResourceListPage"

@@ -11811,7 +11811,7 @@ Multi-line textarea input with Input variants and InputArea-specific dimensions
 
 **Components by Category:**
 - **Input:** Autocomplete, Checkbox, Combobox, DatePicker, DateRangePicker, Field, Input, InputGroup, Label, Radio, Select, SensitiveInput, Slider, Switch, TagInput
-- **Display:** Badge, Breadcrumbs, CloudflareLogo, Code, Collapsible, Empty, LayerCard, Meter, Table, Text
+- **Display:** Badge, Breadcrumbs, CloudflareLogo, Code, Collapsible, Empty, LayerCard, Meter, Table, Text, Artifacts
 - **Feedback:** Banner, Loader, Toasty
 - **Data Visualization:** BubbleMap, Chart, ChoroplethMap, GlobeMap, SankeyChart, TimeseriesChart
 - **Action:** Button, ButtonGroup, ClipboardText, InlineCopyText, Toolbar
