@@ -79,6 +79,10 @@ func (s *Service) shareFromAgent(w http.ResponseWriter, r *http.Request) {
 		response.Error(w, http.StatusBadRequest, fmt.Sprintf("file type not allowed: %s", mimeType))
 		return
 	}
+	if target := strings.ToLower(strings.TrimSpace(payload.StorageTarget)); target == "bitiful" || target == "bitiful-stream" {
+		s.shareFromAgentBitiful(w, r, payload, filename, mimeType, size)
+		return
+	}
 
 	code, err := s.GenerateCode(r.Context(), defaultCodeLength)
 	if err != nil {

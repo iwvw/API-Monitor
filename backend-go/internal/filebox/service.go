@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/iwvw/api-monitor/backend-go/internal/bitiful"
 	"github.com/iwvw/api-monitor/backend-go/internal/config"
 	"github.com/iwvw/api-monitor/backend-go/internal/database"
 	"github.com/iwvw/api-monitor/backend-go/internal/response"
@@ -70,6 +71,7 @@ type Service struct {
 	nodeProvider  NodeStorageProvider
 	agentFiles    AgentFileSource
 	agentUploader AgentFileDirectUploader
+	bitiful       *bitiful.Client
 	voidRooms     map[string]*voidRoom
 	voidMu        sync.Mutex
 	// downloadDedup 记录每个「ip|code」最近一次计数的时刻，用于同一逻辑下载的并发/重复请求去重。
@@ -198,6 +200,7 @@ type PublicEntry struct {
 	Preview          string  `json:"preview,omitempty"`
 	StorageType      string  `json:"storageType,omitempty"`
 	ServerID         *string `json:"serverId,omitempty"`
+	UploadState      string  `json:"uploadState,omitempty"`
 }
 
 type AccessLog struct {
@@ -233,6 +236,7 @@ func New(cfg config.Config, authenticator Authenticator) *Service {
 		dataDir:        dataDir,
 		uploadsDir:     filepath.Join(dataDir, "uploads"),
 		metadataFile:   filepath.Join(dataDir, "metadata.json"),
+		bitiful:        bitiful.NewClient(cfg.BitifulPresignURL),
 		voidRooms:      map[string]*voidRoom{},
 		downloadDedup:  map[string]int64{},
 		publicAttempts: map[string]*publicAttempt{},
@@ -1424,6 +1428,24 @@ func (s *Service) downloadEntry(w http.ResponseWriter, r *http.Request, code str
 		return
 	}
 
+	if entry.Type == "file" && entry.StorageType == "bitiful" {
+		if state, _ := entry.Metadata["bitifulUploadState"].(string); state == "failed" {
+			http.Error(w, "Bitiful upload failed", http.StatusBadGateway)
+			return
+		}
+		if entry.RemotePath == nil || *entry.RemotePath == "" {
+			http.Error(w, "Bitiful link unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		target := strings.TrimSpace(*entry.RemotePath)
+		if !strings.HasPrefix(target, "https://") && !strings.HasPrefix(target, "http://") {
+			http.Error(w, "Invalid Bitiful link", http.StatusBadGateway)
+			return
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
+
 	if entry.StorageType == "remote" {
 		if s.nodeProvider == nil || entry.ServerID == nil || *entry.ServerID == "" {
 			http.Error(w, "Storage node unavailable", http.StatusServiceUnavailable)
@@ -2401,6 +2423,9 @@ func publicEntry(entry *Entry) PublicEntry {
 		StorageType:      entry.StorageType,
 		ServerID:         entry.ServerID,
 	}
+	if state, ok := entry.Metadata["bitifulUploadState"].(string); ok {
+		result.UploadState = state
+	}
 	if entry.Type == "text" && entry.Content != nil && !entry.RequiresPassword {
 		runes := []rune(*entry.Content)
 		if len(runes) > 80 {
@@ -3041,6 +3066,10 @@ func (s *Service) transferStorage(w http.ResponseWriter, r *http.Request, code s
 	}
 	if entry.Type != "file" {
 		response.Error(w, http.StatusBadRequest, "only file shares can be transferred")
+		return
+	}
+	if entry.StorageType == "bitiful" {
+		response.Error(w, http.StatusBadRequest, "bitiful streaming shares cannot be migrated to another storage target")
 		return
 	}
 

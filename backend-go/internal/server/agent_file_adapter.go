@@ -90,6 +90,7 @@ func (a agentFileOperatorAdapter) CopyAgentPathEx(
 		TargetRealPath: opts.TargetRealPath,
 		Backup:         opts.Backup,
 		Verify:         opts.Verify,
+		Transport:      opts.Transport,
 	}, timeout)
 }
 

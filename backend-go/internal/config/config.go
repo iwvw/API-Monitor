@@ -46,6 +46,10 @@ type Config struct {
 	// AGENT_DOWNLOAD_URL 注入;用户设置里的 agent_download_url 仍优先。
 	// 为空时回退到「面板自身 /agent」(老镜像/本地离线场景)。
 	AgentDownloadURL string
+	// BitifulPresignURL 是 Bitiful 预签名服务地址，留空时使用
+	// https://send.bitiful.com；自建 s3-presigned-api-server 时可覆盖。
+	// 环境变量 API_MONITOR_BITIFUL_PRESIGN_URL 配置。
+	BitifulPresignURL string
 	// PublicCORS 控制「无需凭据的文档类接口」是否回显任意 Origin 的 CORS 头。
 	// 打开后 /api/openapi.json、/api/system/openapi.json、/health 可被外部
 	// AI 连接器 / Postman Web / 浏览器端工具直接读取；这些接口都不依赖会话
@@ -77,6 +81,7 @@ func Load(version string) Config {
 		AgentFileRoots:            envList("API_MONITOR_AGENT_FILE_ROOTS"),
 		PublicCORS:                envBool("API_MONITOR_PUBLIC_CORS", true),
 		AgentDownloadURL:          envString("AGENT_DOWNLOAD_URL", ""),
+		BitifulPresignURL:         envString("API_MONITOR_BITIFUL_PRESIGN_URL", ""),
 	}
 }
 

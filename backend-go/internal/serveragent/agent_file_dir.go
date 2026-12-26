@@ -89,6 +89,9 @@ type AgentCopyOptions struct {
 	TargetRealPath bool
 	Backup         bool
 	Verify         bool
+	// Transport 为空或 panel-relay 时走面板中继；bitiful 时走
+	// Bitiful Simul-Transfer：源 Agent 直传对象存储、目标同时拉取落盘。
+	Transport string
 }
 
 // CopyAgentPath 复制文件或整个目录(默认选项),等价于 CopyAgentPathEx。
@@ -116,6 +119,13 @@ func (s *Service) CopyAgentPathEx(
 	dstPath = strings.TrimSpace(dstPath)
 	if srcServerID == "" || dstServerID == "" || srcPath == "" || dstPath == "" {
 		return 0, 0, fmt.Errorf("源/目标 serverId 与路径均为必填")
+	}
+	transport := strings.ToLower(strings.TrimSpace(opts.Transport))
+	if transport == "bitiful" || transport == "bitiful-simul" {
+		return s.copyAgentFileViaBitiful(ctx, srcServerID, srcPath, dstServerID, dstPath, opts, timeout)
+	}
+	if transport != "" && transport != "panel-relay" && transport != "relay" {
+		return 0, 0, fmt.Errorf("不支持的文件传输方式: %s（可选 panel-relay / bitiful）", opts.Transport)
 	}
 	root, err := s.statAgentPath(ctx, srcServerID, srcPath, opts.SourceRealPath)
 	if err != nil {

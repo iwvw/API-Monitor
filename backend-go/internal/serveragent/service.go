@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/iwvw/api-monitor/backend-go/internal/applog"
+	"github.com/iwvw/api-monitor/backend-go/internal/bitiful"
 	"github.com/iwvw/api-monitor/backend-go/internal/cloudflare"
 	"github.com/iwvw/api-monitor/backend-go/internal/config"
 	"github.com/iwvw/api-monitor/backend-go/internal/database"
@@ -39,6 +40,7 @@ type Service struct {
 	engineIO                      *EngineIOServer
 	registry                      *ConnectionRegistry
 	metricsHub                    *MetricsHub
+	bitiful                       *bitiful.Client
 	ptyHub                        *ptyDataHub
 	presence                      *agentPresenceManager
 	terminalBroker                *agentTerminalBroker
@@ -109,6 +111,7 @@ func New(cfg config.Config) *Service {
 		engineIO:                      engineIO,
 		registry:                      registry,
 		metricsHub:                    metricsHub,
+		bitiful:                       bitiful.NewClient(cfg.BitifulPresignURL),
 		ptyHub:                        ptyHub,
 		terminalBroker:                newAgentTerminalBroker(),
 		agentPortBroker:               newAgentPortBroker(),

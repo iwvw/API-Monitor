@@ -1810,6 +1810,48 @@ func TestHostFileCopyBuildsRelayCall(t *testing.T) {
 	}
 }
 
+func TestHostFileCopyPassesBitifulTransport(t *testing.T) {
+	cfg := config.Config{DataDir: t.TempDir(), DBName: "data.db"}
+	service := New(cfg)
+	defer service.Shutdown()
+
+	var gotOpts AgentCopyOptions
+	service.agentFileOps = fakeFileOperator{gotCopyOpts: &gotOpts}
+
+	result, err := service.hostFileCopy(context.Background(), map[string]interface{}{
+		"sourceServerId": "srv-a",
+		"sourcePath":     "/data/a.bin",
+		"targetServerId": "srv-b",
+		"targetPath":     "/data/b.bin",
+		"transport":      "bitiful",
+	})
+	if err != nil {
+		t.Fatalf("hostFileCopy err: %v", err)
+	}
+	if gotOpts.Transport != "bitiful" {
+		t.Fatalf("transport not passed: %#v", gotOpts)
+	}
+	payload := result.(map[string]interface{})
+	if payload["transport"] != "bitiful-simul" || payload["streaming"] != true {
+		t.Fatalf("unexpected payload: %#v", payload)
+	}
+
+	copyResult, err := service.agentTransferFile(context.Background(), map[string]interface{}{
+		"sourceServerId": "srv-a",
+		"sourcePath":     "/data/a.bin",
+		"targetServerId": "srv-b",
+		"targetPath":     "/data/b.bin",
+		"transport":      "bitiful",
+	})
+	if err != nil {
+		t.Fatalf("agentTransferFile err: %v", err)
+	}
+	m := copyResult.(map[string]interface{})
+	if m["transport"] != "agent-to-agent" || m["copyTransport"] != "bitiful-simul" {
+		t.Fatalf("unexpected agentTransferFile payload: %#v", m)
+	}
+}
+
 func TestAgentUploadChunkRequiresExplicitOffset(t *testing.T) {
 	cfg := config.Config{DataDir: t.TempDir(), DBName: "data.db"}
 	service := New(cfg)
@@ -1879,6 +1921,7 @@ type fakeFileOperator struct {
 	onChunk      func(offset int64, truncate bool)
 	gotRealPath  *bool
 	statRealPath *bool
+	gotCopyOpts  *AgentCopyOptions
 	onCopy       func(src, dst string)
 }
 
@@ -1896,7 +1939,10 @@ func (f fakeFileOperator) CopyAgentPath(_ context.Context, srcID, srcPath string
 	return 1, 0, nil
 }
 
-func (f fakeFileOperator) CopyAgentPathEx(_ context.Context, srcID, srcPath, dstID, dstPath string, _ AgentCopyOptions, _ time.Duration) (int64, int64, error) {
+func (f fakeFileOperator) CopyAgentPathEx(_ context.Context, srcID, srcPath, dstID, dstPath string, opts AgentCopyOptions, _ time.Duration) (int64, int64, error) {
+	if f.gotCopyOpts != nil {
+		*f.gotCopyOpts = opts
+	}
 	if f.onCopy != nil {
 		f.onCopy(srcID+":"+srcPath, dstID+":"+dstPath)
 	}

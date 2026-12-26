@@ -551,14 +551,14 @@ func init() {
 	// 公开订阅信息页（无凭据 GET），无需请求体。
 	routeRequestContracts["/api/subscription/public/{token}"] = noBody
 	routeRequestContracts["/api/server/accounts"] = obj([]string{"name", "host", "port"}, map[string]prop{
-		"name":       {t: "string", req: true},
-		"host":       {t: "string", req: true},
-		"port":       {t: "integer", req: true},
-		"username":   {t: "string"},
-		"authMethod": {t: "string", e: []string{"password", "key", "agent"}},
-		"password":   {t: "string"},
-		"privateKey": {t: "string"},
-		"group":      {t: "string"},
+		"name":                    {t: "string", req: true},
+		"host":                    {t: "string", req: true},
+		"port":                    {t: "integer", req: true},
+		"username":                {t: "string"},
+		"authMethod":              {t: "string", e: []string{"password", "key", "agent"}},
+		"password":                {t: "string"},
+		"privateKey":              {t: "string"},
+		"group":                   {t: "string"},
 		"remote_desktop_nat_ips":  {t: "string", d: "远程桌面 1:1 NAT/公网 IP 直连广播列表（逗号分隔）"},
 		"remote_desktop_nat_type": {t: "string", e: []string{"host", "srflx"}, d: "上述地址使用的 ICE 候选类型"},
 	})
@@ -889,13 +889,13 @@ func init() {
 	routeRequestContracts["/api/filebox/shares"] = noBody
 	routeRequestContracts["/api/filebox/access-logs"] = noBody
 	routeRequestContracts["/api/filebox/share-from-agent"] = obj([]string{"serverId", "remotePath"}, map[string]prop{
-		"serverId":      {t: "string", req: true, d: "Agent 主机 ID"},
-		"remotePath":    {t: "string", req: true, d: "主机上的文件绝对路径或虚拟路径"},
-		"storageTarget": {t: "string", d: "auto（默认，优先可用节点并用 Agent 直传）/ local / 指定存储节点 serverId"},
-		"expiry":        {t: "string", d: "有效期小时数，如 24"},
-		"burn_after_reading": {t: "boolean", d: "阅后即焚"},
-		"max_downloads": {t: "string", d: "最大下载次数，0 为不限"},
-		"access_password": {t: "string", d: "访问密码"},
+		"serverId":           {t: "string", req: true, d: "Agent 主机 ID"},
+		"remotePath":         {t: "string", req: true, d: "主机上的文件绝对路径或虚拟路径"},
+		"storageTarget":      {t: "string", d: "auto（默认，优先可用节点并用 Agent 直传）/ local / bitiful（即传即收，上传未完成即可下载，≤1GiB、≤30分钟、最多2次下载）/ 指定存储节点 serverId"},
+		"expiry":             {t: "string", d: "有效期小时数，如 24；bitiful 时最多 0.5"},
+		"burn_after_reading": {t: "boolean", d: "阅后即焚；bitiful 不支持（临时直链签发后无法撤回）"},
+		"max_downloads":      {t: "string", d: "最大下载次数，0 为不限；bitiful 时最多 2"},
+		"access_password":    {t: "string", d: "访问密码"},
 	})
 	routeRequestContracts["/api/m365/registrations"] = noBody
 	routeRequestContracts["/api/filebox/void/rooms"] = voidRoomCreateContract()

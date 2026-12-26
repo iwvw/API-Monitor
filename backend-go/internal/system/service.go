@@ -74,6 +74,7 @@ type AgentCopyOptions struct {
 	TargetRealPath bool
 	Backup         bool
 	Verify         bool
+	Transport      string
 }
 
 type alertState struct {
