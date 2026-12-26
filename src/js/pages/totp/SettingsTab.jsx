@@ -277,7 +277,7 @@ const SettingsTab = ({
               </div>
               <p>
                 在插件设置页填写上方地址，并粘贴刚生成的一次性配对码；配对码 10
-                分钟后失效且只能使用一次。
+                分钟后失效且只能使用一次。非本机地址需使用 HTTPS。
               </p>
             </div>
           </AnimatedCollapse>
