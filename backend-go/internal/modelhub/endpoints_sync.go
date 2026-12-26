@@ -444,19 +444,22 @@ func (s *Service) importEndpointsRoute(w http.ResponseWriter, r *http.Request) {
 			headersJSON, _ = json.Marshal(cleanHeaders(ep.Headers))
 		}
 		var enabledModelsVal interface{}
-		enabled := ep.EnabledModels
-		if enabled != nil {
-			enabled = normalizeModelList(enabled)
+		enabled := []string{}
+		if len(ep.Models) > 0 {
+			if ep.EnabledModels != nil {
+				enabled = normalizeModelList(ep.EnabledModels)
+			} else {
+				enabled = subtractModels(ep.Models, ep.DisabledModels)
+			}
 			enabledModelsVal = endpointWhitelistJSON(enabled)
-		} else if len(ep.Models) > 0 {
-			enabled = subtractModels(ep.Models, ep.DisabledModels)
-			enabledModelsVal = endpointWhitelistJSON(enabled)
-		} else {
-			enabled = []string{}
 		}
-		disabledJSON, _ := json.Marshal(subtractModels(ep.Models, enabled))
+		// models 为空时保持 enabled_models 为 NULL，避免导出再导入后把
+		// 尚未首次拉取目录的端点永久锁成「全部停用」。
+		var disabledJSON []byte
 		if enabledModelsVal == nil {
 			disabledJSON, _ = json.Marshal(normalizeModelList(ep.DisabledModels))
+		} else {
+			disabledJSON, _ = json.Marshal(subtractModels(ep.Models, enabled))
 		}
 		proxyJSON, _ := json.Marshal([]string{})
 		if len(ep.ProxyPool) > 0 {
