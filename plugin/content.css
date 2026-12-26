@@ -1,6 +1,5 @@
-/* API Monitor 2FA - Kumo-like extension surface */
-
-:root {
+.api-monitor-2fa-btn,
+.api-monitor-2fa-picker {
     --api-monitor-2fa-bg: #f6f7f9;
     --api-monitor-2fa-base: #ffffff;
     --api-monitor-2fa-recessed: #f1f3f6;
@@ -15,7 +14,8 @@
 }
 
 @media (prefers-color-scheme: dark) {
-    :root {
+    .api-monitor-2fa-btn,
+    .api-monitor-2fa-picker {
         --api-monitor-2fa-bg: #101216;
         --api-monitor-2fa-base: #171a21;
         --api-monitor-2fa-recessed: #20242d;
@@ -124,6 +124,13 @@
     background: var(--api-monitor-2fa-recessed);
 }
 
+.api-monitor-2fa-btn:focus-visible,
+.api-monitor-2fa-picker .account-item:focus-visible,
+.api-monitor-2fa-show-all:focus-visible {
+    outline: 2px solid var(--api-monitor-2fa-brand);
+    outline-offset: 2px;
+}
+
 .api-monitor-2fa-info,
 .api-monitor-2fa-code-wrapper {
     display: contents;
@@ -188,6 +195,17 @@
 
 .api-monitor-2fa-progress-bar.low {
     background: var(--api-monitor-2fa-danger);
+}
+
+.api-monitor-2fa-hotp {
+    grid-column: 2;
+    grid-row: 2;
+    justify-self: end;
+    align-self: center;
+    color: var(--api-monitor-2fa-subtle);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
 }
 
 .api-monitor-2fa-list-container .loading,

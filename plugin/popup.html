@@ -250,6 +250,23 @@
 
         .progress-bar.low { background: var(--error-color); }
 
+        .hotp-tag {
+            color: var(--text-sub);
+            font-size: 10px;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            line-height: 1;
+            text-align: right;
+        }
+
+        .account-item:focus-visible,
+        .settings-btn:focus-visible,
+        .native-toggle:focus-within,
+        .search-box input:focus-visible {
+            outline: 2px solid var(--accent-color);
+            outline-offset: 2px;
+        }
+
         .state-panel {
             margin: 8px;
             border: 1px solid var(--border-color);
@@ -315,6 +332,7 @@
     <div id="main"></div>
     <div id="toast" class="toast">复制成功</div>
 
+    <script src="utils.js"></script>
     <script src="popup.js"></script>
 </body>
 </html>

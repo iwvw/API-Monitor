@@ -1,15 +1,13 @@
-/**
- * API Monitor 2FA - 设置页面逻辑
- */
+const { validateServerUrl, httpErrorMessage } = globalThis.ApiMonitorPluginUtils;
 
 const form = document.getElementById('settingsForm');
 const serverUrlInput = document.getElementById('serverUrl');
 const tokenInput = document.getElementById('token');
 const showFillButtonInput = document.getElementById('showFillButton');
 const messageEl = document.getElementById('message');
+let messageTimer = null;
 
-// 加载已保存的设置
-chrome.storage.local.get(['serverUrl', 'token', 'showFillButton', 'masterEnabled'], (result) => {
+chrome.storage.local.get(['serverUrl', 'token', 'showFillButton'], (result) => {
   if (result.serverUrl) {
     serverUrlInput.value = result.serverUrl;
   }
@@ -17,52 +15,48 @@ chrome.storage.local.get(['serverUrl', 'token', 'showFillButton', 'masterEnabled
     tokenInput.value = result.token;
   }
   showFillButtonInput.checked = result.showFillButton !== false;
-  // masterEnabled 在设置页不可见，但我们需要保留它
-  window._masterEnabled = result.masterEnabled !== false;
 });
 
-// 显示消息
 function showMessage(text, type) {
+  if (messageTimer) clearTimeout(messageTimer);
   messageEl.textContent = text;
   messageEl.className = 'message ' + type;
   messageEl.style.display = 'block';
 
-  setTimeout(() => {
+  messageTimer = setTimeout(() => {
     messageEl.style.display = 'none';
-  }, 3000);
+    messageTimer = null;
+  }, 5000);
 }
 
-// 保存设置
+function saveSettings(serverUrl, token, showFillButton, onSaved) {
+  chrome.storage.local.set({ serverUrl, token, showFillButton }, () => {
+    if (chrome.runtime.lastError) {
+      showMessage('保存设置失败: ' + chrome.runtime.lastError.message, 'error');
+      return;
+    }
+    if (onSaved) onSaved();
+  });
+}
+
 form.addEventListener('submit', async (e) => {
   e.preventDefault();
 
-  const serverUrl = serverUrlInput.value.trim().replace(/\/$/, ''); // 移除末尾斜杠
+  const validation = validateServerUrl(serverUrlInput.value);
+  if (!validation.ok) {
+    showMessage(validation.error, 'error');
+    return;
+  }
+  const serverUrl = validation.url;
   let token = tokenInput.value.trim();
   const showFillButton = showFillButtonInput.checked;
 
-  if (!serverUrl) {
-    showMessage('请输入服务器地址', 'error');
-    return;
-  }
-
-  let parsedServerUrl;
-  try {
-    parsedServerUrl = new URL(serverUrl);
-  } catch {
-    showMessage('服务器地址格式无效', 'error');
-    return;
-  }
-  const isLoopback = ['localhost', '127.0.0.1', '::1'].includes(parsedServerUrl.hostname);
-  if (parsedServerUrl.protocol !== 'https:' && !isLoopback) {
-    showMessage('非本机服务器必须使用 HTTPS', 'error');
-    return;
-  }
   if (!token.startsWith('akp_') && !token.startsWith('pair_')) {
     showMessage('请输入 pair_ 配对码或 akp_ 插件 API Key', 'error');
     return;
   }
 
-  // 测试连接
+  let pairingClaimed = false;
   try {
     if (token.startsWith('pair_')) {
       const pairingResponse = await fetch(`${serverUrl}/api/auth/plugin-pairings/claim`, {
@@ -71,11 +65,14 @@ form.addEventListener('submit', async (e) => {
         body: JSON.stringify({ code: token })
       });
       const pairingResult = await pairingResponse.json().catch(() => ({}));
-      token = pairingResult.data?.token || pairingResult.token || '';
-      if (!pairingResponse.ok || !token.startsWith('akp_')) {
+      const issuedToken = pairingResult.data?.token || pairingResult.token || '';
+      if (!pairingResponse.ok || !issuedToken.startsWith('akp_')) {
         showMessage(pairingResult.error || '配对码无效、已使用或已过期', 'error');
         return;
       }
+      token = issuedToken;
+      tokenInput.value = token;
+      pairingClaimed = true;
     }
     const response = await fetch(`${serverUrl}/api/totp/accounts`, {
       headers: {
@@ -83,27 +80,43 @@ form.addEventListener('submit', async (e) => {
         Authorization: `Bearer ${token}`
       }
     });
+    const data = await response.json().catch(() => ({}));
 
     if (!response.ok) {
-      showMessage('连接失败: ' + response.status, 'error');
+      if (pairingClaimed) {
+        saveSettings(serverUrl, token, showFillButton, () => {
+          showMessage('配对凭据已保存，但当前无法验证连接：' + httpErrorMessage(response.status), 'warning');
+        });
+        return;
+      }
+      showMessage(httpErrorMessage(response.status), 'error');
       return;
     }
 
-    const data = await response.json();
     if (!data.success) {
-      showMessage('认证失败，请先登录主程序并检查 API Key', 'error');
+      if (pairingClaimed) {
+        saveSettings(serverUrl, token, showFillButton, () => {
+          showMessage('配对凭据已保存，但验证失败：' + (data.error || '认证失败'), 'warning');
+        });
+        return;
+      }
+      showMessage(data.error || '认证失败，请先登录主程序并检查 API Key', 'error');
       return;
     }
 
-    // 保存配置
-    chrome.storage.local.set({ serverUrl, token, showFillButton }, () => {
+    saveSettings(serverUrl, token, showFillButton, () => {
       showMessage('设置已保存', 'success');
       setTimeout(() => {
         window.close();
       }, 1000);
     });
-
   } catch (error) {
+    if (pairingClaimed) {
+      saveSettings(serverUrl, token, showFillButton, () => {
+        showMessage('配对凭据已保存，但网络异常: ' + error.message, 'warning');
+      });
+      return;
+    }
     showMessage('网络错误: ' + error.message, 'error');
   }
 });

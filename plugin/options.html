@@ -196,6 +196,16 @@
             background: color-mix(in srgb, var(--error-color) 12%, transparent);
             color: var(--error-color);
         }
+
+        .message.warning {
+            border-color: color-mix(in srgb, var(--accent-color) 34%, transparent);
+            background: color-mix(in srgb, var(--accent-color) 12%, transparent);
+            color: var(--accent-color);
+        }
+
+        .message {
+            line-height: 1.5;
+        }
     </style>
 </head>
 <body>
@@ -224,6 +234,7 @@
         </form>
         <div id="message" class="message" style="display: none;"></div>
     </div>
+    <script src="utils.js"></script>
     <script src="options.js"></script>
 </body>
 </html>
