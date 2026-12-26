@@ -1406,6 +1406,26 @@ func (s *Service) downloadEntry(w http.ResponseWriter, r *http.Request, code str
 	}
 	s.notePublicSuccess(ip, code)
 
+	// Bitiful 链接本身不可用时要在占用下载名额前拒绝，否则上传失败会白白
+	// 消耗 MaxDownloads 配额；过期/配额校验仍由下面的 AccessEntry 完成。
+	bitifulTarget := ""
+	if entry.Type == "file" && entry.StorageType == "bitiful" {
+		if state, _ := entry.Metadata["bitifulUploadState"].(string); state == "failed" {
+			http.Error(w, "Bitiful upload failed", http.StatusBadGateway)
+			return
+		}
+		if entry.RemotePath == nil || *entry.RemotePath == "" {
+			http.Error(w, "Bitiful link unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		target := strings.TrimSpace(*entry.RemotePath)
+		if !strings.HasPrefix(target, "https://") && !strings.HasPrefix(target, "http://") {
+			http.Error(w, "Invalid Bitiful link", http.StatusBadGateway)
+			return
+		}
+		bitifulTarget = target
+	}
+
 	// 先原子占用下载名额（计数/烧毁删除）再发送内容：并发请求同时通过的
 	// MaxDownloads 检查不会全部放行，超卖窗口关闭。
 	if err := s.AccessEntry(context.Background(), entry.Code, metaFromRequest(r)); err != nil {
@@ -1428,21 +1448,8 @@ func (s *Service) downloadEntry(w http.ResponseWriter, r *http.Request, code str
 		return
 	}
 
-	if entry.Type == "file" && entry.StorageType == "bitiful" {
-		if state, _ := entry.Metadata["bitifulUploadState"].(string); state == "failed" {
-			http.Error(w, "Bitiful upload failed", http.StatusBadGateway)
-			return
-		}
-		if entry.RemotePath == nil || *entry.RemotePath == "" {
-			http.Error(w, "Bitiful link unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		target := strings.TrimSpace(*entry.RemotePath)
-		if !strings.HasPrefix(target, "https://") && !strings.HasPrefix(target, "http://") {
-			http.Error(w, "Invalid Bitiful link", http.StatusBadGateway)
-			return
-		}
-		http.Redirect(w, r, target, http.StatusFound)
+	if bitifulTarget != "" {
+		http.Redirect(w, r, bitifulTarget, http.StatusFound)
 		return
 	}
 
