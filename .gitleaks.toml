@@ -235,3 +235,17 @@ paths = [
   '''^backend-go/internal/tokenharbor/''',
   '''^src/js/pages/modelhub/plugins/TokenHarborPlugin\.jsx$''',
 ]
+
+# ---------------------------------------------------------------------------
+# Vendored Draw.io static runtime.
+#
+# Upstream Draw.io bundles public OAuth application client IDs (Dropbox app id,
+# GitHub client id, Trello key) and shape geometry strings that generic
+# detectors match by shape. These are third-party build artifacts, not secrets
+# belonging to this project; real credentials must never be stored here.
+# ---------------------------------------------------------------------------
+[[allowlists]]
+description = "Vendored Draw.io static assets (upstream public client IDs and shape data)."
+paths = [
+  '''^src/pwa-public/vendor/drawio/''',
+]
