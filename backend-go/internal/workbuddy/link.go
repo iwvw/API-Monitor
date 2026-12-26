@@ -99,7 +99,7 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 	allModels := s.allModelIDs(ctx)
 	s.ensureModelWhitelist(ctx)
 	models := s.enabledModelIDs()
-	modelsJSON, _ := json.Marshal(allModels)
+	modelsJSON, _ := json.Marshal(models)
 	enabledJSON, _ := json.Marshal(models)
 	disabled := modelwhitelist.Subtract(allModels, models)
 	disabledJSON, _ := json.Marshal(disabled)
@@ -131,7 +131,7 @@ func (s *Service) linkCreate(w http.ResponseWriter, r *http.Request) {
 		"linked":     true,
 		"endpointId": linkedEndpointID,
 		"baseUrl":    s.linkBaseURL(),
-		"models":     allModels,
+		"models":     models,
 	})
 }
 
@@ -193,7 +193,10 @@ func (s *Service) syncLinkedEndpointModels(ctx context.Context) {
 		disabled = modelwhitelist.Subtract(allModels, models)
 	}
 	disabledPayload, _ := json.Marshal(disabled)
-	modelsPayload, _ := json.Marshal(allModels)
+	// 插件的模型开关是唯一权威：端点 models 与 enabled_models 都只写启用项，
+	// 避免停用模型在端点模型列表里全部显示出来。停用项仍记入 disabled_models
+	// 供旧读取路径兼容；后续插件重新启用时再同步回 models。
+	modelsPayload, _ := json.Marshal(models)
 	enabledPayload, _ := json.Marshal(models)
 
 	_, _ = db.ExecContext(ctx, `

@@ -39,7 +39,7 @@ func (s *Service) catalog(ctx context.Context) []ModelInfo {
 	s.storeCatalogSnapshot(merged, sets)
 	// 首次拿到目录时把存量黑名单迁移成白名单并持久化，之后新增模型默认停用。
 	s.initModelWhitelist(ctx, merged)
-	// 目录刷新后同步到已接入网关端点：models 写完整目录，enabled_models 写白名单。
+	// 目录刷新后同步到已接入网关端点：models 与 enabled_models 只写启用名单。
 	s.syncLinkedEndpointModels(ctx)
 	return merged
 }

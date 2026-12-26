@@ -125,9 +125,9 @@ func TestModelToggleWritesThroughToGatewayEndpoint(t *testing.T) {
 	if got := readLinkedDisabled(t, s); len(got) != 1 || got[0] != "hy3" {
 		t.Fatalf("停用模型未同步到网关端点 disabled_models: %v", got)
 	}
-	// models 列保存上游完整目录；enabled_models 记录启用白名单，disabled_models 为镜像。
-	if got := readLinkedModels(t, s); len(got) != 2 {
-		t.Fatalf("停用后网关端点 models 应保留完整目录: %v", got)
+	// 插件开关是权威：端点 models 与 enabled_models 都只保留启用项。
+	if got := readLinkedModels(t, s); len(got) != 1 || got[0] != "glm-5.2" {
+		t.Fatalf("停用后网关端点 models 应只剩启用项: %v", got)
 	}
 	if got := readLinkedEnabled(t, s); len(got) != 1 || got[0] != "glm-5.2" {
 		t.Fatalf("停用后网关端点 enabled_models 应只剩启用项: %v", got)
@@ -173,8 +173,7 @@ func TestBatchToggleWritesThrough(t *testing.T) {
 	}
 }
 
-// 启动对账：目录缓存已就绪时，按当前启用白名单对账端点 enabled_models，
-// 完整目录 models 保持不动。
+// 启动对账：目录缓存已就绪时，按当前启用白名单对账端点 models 与 enabled_models。
 func TestReconcileLinkedEndpointShrinksModelsColumn(t *testing.T) {
 	s := newTestService(t)
 	seedLinkedEndpoint(t, s)
@@ -206,8 +205,8 @@ func TestReconcileLinkedEndpointShrinksModelsColumn(t *testing.T) {
 	// SaveSettings 已写穿过一次，这里再显式对账验证幂等。
 	s.ReconcileLinkedEndpoint(context.Background())
 
-	if got := readLinkedModels(t, s); len(got) != 2 {
-		t.Fatalf("对账后 models 列应保留完整目录: %v", got)
+	if got := readLinkedModels(t, s); len(got) != 1 || got[0] != "glm-5.2" {
+		t.Fatalf("对账后 models 列应只剩启用项: %v", got)
 	}
 	if got := readLinkedEnabled(t, s); len(got) != 1 || got[0] != "glm-5.2" {
 		t.Fatalf("对账后 enabled_models 应只剩启用项: %v", got)
