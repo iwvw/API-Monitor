@@ -106,6 +106,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.toggleGatewayKey(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "keys" && parts[2] == "rotate" && method == http.MethodPost:
 		s.rotateGatewayKey(w, r, parts[1])
+	case len(parts) == 3 && parts[0] == "keys" && parts[2] == "usage" && method == http.MethodGet:
+		s.getGatewayKeyUsage(w, r, parts[1])
+	case len(parts) == 4 && parts[0] == "keys" && parts[2] == "usage" && parts[3] == "export" && method == http.MethodGet:
+		s.exportGatewayKeyUsage(w, r, parts[1])
 	case len(parts) == 3 && parts[0] == "keys" && parts[2] == "default" && method == http.MethodPut:
 		s.setDefaultGatewayKey(w, r, parts[1])
 	case len(parts) == 1 && parts[0] == "export" && method == http.MethodGet:
