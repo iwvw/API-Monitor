@@ -1,13 +1,13 @@
 import { Button } from '@cloudflare/kumo/components/button';
 import { Switch } from '@cloudflare/kumo/components/switch';
 import { SkeletonLine } from '@cloudflare/kumo/components/loader';
-import { LayerCard, Table, ClipboardText, Popover } from '@cloudflare/kumo';
+import { LayerCard, Table, ClipboardText } from '@cloudflare/kumo';
 import { handleEditableRowDoubleClick } from '../../modules/tableInteractions.js';
 import { GATEWAY_KEY_DISPLAY_MASK } from './constants.js';
 import { formatTokensZh } from './utils.js';
 import { formatDateTime } from '../../modules/utils.js';
 import { StatusBadge, AppTable } from '../../components/ui/AppPrimitives.jsx';
-import { Trash, RotateCw, Edit, Star } from '../../components/Icons.jsx';
+import { Trash, RotateCw, Edit, Star, Activity } from '../../components/Icons.jsx';
 import {
   MobileCard,
   MobileCardActions,
@@ -26,7 +26,7 @@ const GATEWAY_KEY_COLUMNS = [
   { id: 'expiresAt', role: 'datetime', width: 148, minWidth: 128, align: 'center' },
   { id: 'requests', role: 'count', width: 80, minWidth: 64, align: 'center' },
   { id: 'tokens', role: 'count', width: 132, minWidth: 80, maxWidth: 160, align: 'center' },
-  { id: 'actions', role: 'actions-lg', width: 184, minWidth: 168 },
+  { id: 'actions', role: 'actions-lg', width: 220, minWidth: 204 },
 ];
 
 export function GatewayKeysTab({ keys, isArmed }) {
@@ -39,6 +39,7 @@ export function GatewayKeysTab({ keys, isArmed }) {
     setDefaultGatewayKey,
     rotateGatewayKey,
     deleteGatewayKey,
+    openGatewayKeyUsage,
   } = keys;
 
   const renderKeyToggle = item => (
@@ -90,6 +91,17 @@ export function GatewayKeysTab({ keys, isArmed }) {
       <Button
         shape="square"
         size="sm"
+        variant="outline"
+        aria-label="用量详情"
+        onClick={() => openGatewayKeyUsage(item)}
+        className="hover:text-brand text-kumo-subtle"
+        title="用量详情"
+      >
+        <Activity className="w-3.5 h-3.5" />
+      </Button>
+      <Button
+        shape="square"
+        size="sm"
         variant={isArmed(`gateway-key-${item.id}`) ? 'destructive' : 'secondary-destructive'}
         aria-label="删除密钥"
         onClick={() => deleteGatewayKey(item)}
@@ -105,41 +117,20 @@ export function GatewayKeysTab({ keys, isArmed }) {
     const quota = Number(item.maxTokensQuota) || 0;
     const overQuota = quota > 0 && used >= quota;
     return (
-      <Popover>
-        <Popover.Trigger
-          nativeButton={false}
-          render={
-            <Button
-              type="button"
-              size="sm"
-              variant="ghost"
-              className="h-auto min-h-0 gap-1 px-1.5 font-mono text-[0.9em] font-normal"
-              title="查看完整用量"
-            >
-              <span className={overQuota ? 'text-kumo-danger' : 'text-kumo-strong'}>
-                {formatTokensZh(used)}
-              </span>
-              {quota > 0 && <span className="text-kumo-subtle">/ {formatTokensZh(quota)}</span>}
-            </Button>
-          }
-        />
-        <Popover.Content side="bottom" align="center" className="w-auto px-3 py-2">
-          <div className="flex items-center justify-between gap-6 text-xs leading-normal">
-            <span className="text-kumo-subtle">已用词元</span>
-            <span className="font-mono tabular-nums text-kumo-strong">
-              {used.toLocaleString('en-US', { useGrouping: false })}
-            </span>
-          </div>
-          {quota > 0 && (
-            <div className="mt-1 flex items-center justify-between gap-6 text-xs leading-normal">
-              <span className="text-kumo-subtle">配额</span>
-              <span className="font-mono tabular-nums text-kumo-strong">
-                {quota.toLocaleString('en-US', { useGrouping: false })}
-              </span>
-            </div>
-          )}
-        </Popover.Content>
-      </Popover>
+      <Button
+        type="button"
+        size="sm"
+        variant="ghost"
+        className="h-auto min-h-0 gap-1 px-1.5 font-mono text-[0.9em] font-normal"
+        onClick={() => openGatewayKeyUsage(item)}
+        aria-label={`查看 ${item.name || '未命名密钥'} 的用量详情`}
+        title="查看累计用量详情"
+      >
+        <span className={overQuota ? 'text-kumo-danger' : 'text-kumo-strong'}>
+          {formatTokensZh(used)}
+        </span>
+        {quota > 0 && <span className="text-kumo-subtle">/ {formatTokensZh(quota)}</span>}
+      </Button>
     );
   };
 

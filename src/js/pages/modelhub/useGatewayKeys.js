@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { toast } from '../../modules/toast.js';
 import { dialog } from '../../modules/dialog.js';
 import { useConfirmPress } from '../../hooks/useConfirmPress.js';
@@ -6,6 +6,7 @@ import { getAuthHeaders, toLocalDateTimeValue, parseLocalDateTime } from './util
 
 export function useGatewayKeys() {
   const { confirmPress } = useConfirmPress();
+const gatewayKeyUsageRequestRef = useRef(0);
 const [gatewayKeys, setGatewayKeys] = useState([]);
 const [gatewayKeysLoading, setGatewayKeysLoading] = useState(false);
 const [gatewayKeyToggleLoading, setGatewayKeyToggleLoading] = useState({});
@@ -22,6 +23,53 @@ const [gatewayKeyAdvancedOpen, setGatewayKeyAdvancedOpen] = useState(false);
 const [gatewayKeyFormError, setGatewayKeyFormError] = useState('');
 const [gatewayKeySaving, setGatewayKeySaving] = useState(false);
 const [newGatewayKey, setNewGatewayKey] = useState(null);
+const [gatewayKeyUsageTarget, setGatewayKeyUsageTarget] = useState(null);
+const [gatewayKeyUsage, setGatewayKeyUsage] = useState(null);
+const [gatewayKeyUsageLoading, setGatewayKeyUsageLoading] = useState(false);
+const [gatewayKeyUsageError, setGatewayKeyUsageError] = useState('');
+
+const fetchGatewayKeyUsage = useCallback(async (key, preserveData = false) => {
+  if (!key?.id) return;
+  const requestId = ++gatewayKeyUsageRequestRef.current;
+  setGatewayKeyUsageLoading(true);
+  setGatewayKeyUsageError('');
+  if (!preserveData) setGatewayKeyUsage(null);
+  try {
+    const response = await fetch(`/api/modelhub/keys/${encodeURIComponent(key.id)}/usage`, {
+      headers: getAuthHeaders(),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+    if (requestId !== gatewayKeyUsageRequestRef.current) return;
+    setGatewayKeyUsage(data);
+  } catch (error) {
+    if (requestId !== gatewayKeyUsageRequestRef.current) return;
+    setGatewayKeyUsageError(error.message || '加载用量详情失败');
+  } finally {
+    if (requestId === gatewayKeyUsageRequestRef.current) {
+      setGatewayKeyUsageLoading(false);
+    }
+  }
+}, []);
+
+const openGatewayKeyUsage = useCallback(key => {
+  if (!key?.id) return;
+  setGatewayKeyUsageTarget(key);
+  fetchGatewayKeyUsage(key, false);
+}, [fetchGatewayKeyUsage]);
+
+const refreshGatewayKeyUsage = useCallback(() => {
+  if (!gatewayKeyUsageTarget?.id) return;
+  fetchGatewayKeyUsage(gatewayKeyUsageTarget, true);
+}, [gatewayKeyUsageTarget, fetchGatewayKeyUsage]);
+
+const closeGatewayKeyUsage = useCallback(() => {
+  gatewayKeyUsageRequestRef.current += 1;
+  setGatewayKeyUsageTarget(null);
+  setGatewayKeyUsage(null);
+  setGatewayKeyUsageError('');
+  setGatewayKeyUsageLoading(false);
+}, []);
 
 const loadGatewayKeys = useCallback(async () => {
   setGatewayKeysLoading(true);
@@ -260,5 +308,12 @@ const deleteGatewayKey = async key => {
     setDefaultGatewayKey,
     rotateGatewayKey,
     deleteGatewayKey,
+    gatewayKeyUsageTarget,
+    gatewayKeyUsage,
+    gatewayKeyUsageLoading,
+    gatewayKeyUsageError,
+    openGatewayKeyUsage,
+    refreshGatewayKeyUsage,
+    closeGatewayKeyUsage,
   };
 }

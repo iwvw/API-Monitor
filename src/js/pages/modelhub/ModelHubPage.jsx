@@ -57,6 +57,7 @@ import { EndpointFormDialog } from './EndpointFormDialog.jsx';
 import { AddModelDialog } from './AddModelDialog.jsx';
 import { ProxyManagerDialog } from './ProxyManagerDialog.jsx';
 import { GatewayKeyDialogs } from './GatewayKeyDialogs.jsx';
+import { GatewayKeyUsageDialog } from './GatewayKeyUsageDialog.jsx';
 import { HealthCheckDialog } from './HealthCheckDialog.jsx';
 
 function ModelHubPage() {
@@ -771,6 +772,7 @@ function ModelHubPage() {
 
       {/* 2. Gateway Key Dialogs */}
       <GatewayKeyDialogs keysApi={keysApi} endpointsApi={endpointsApi} />
+      <GatewayKeyUsageDialog keysApi={keysApi} />
 
       {/* 3. Health Check Config Dialog */}
       <HealthCheckDialog healthApi={healthApi} />
