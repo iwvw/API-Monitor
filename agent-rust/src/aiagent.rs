@@ -1683,6 +1683,7 @@ fn acquire_v2_page_flight(key: &V2PageCacheKey) -> Arc<V2PageFlight> {
 /// `mode` 决定投影档位：
 /// - `Full`：逐条消息剥大字段（保留工具元数据壳），一次取全（旧行为）；
 /// - `Skeleton`：按轮聚合成骨架，默认只取最近若干页以保首屏速度。
+#[cfg(test)]
 async fn handle_v2_lightweight_request(
     port: u16,
     session_id: &str,

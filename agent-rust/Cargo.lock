@@ -105,7 +105,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "api-monitor-agent"
-version = "0.6.79"
+version = "0.6.80"
 dependencies = [
  "async-trait",
  "axum",
