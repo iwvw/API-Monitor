@@ -1,6 +1,6 @@
 [package]
 name = "api-monitor-agent"
-version = "0.6.77"
+version = "0.6.79"
 edition = "2021"
 
 [dependencies]
@@ -33,6 +33,7 @@ hex = "0.4"
 bytes = "1.10"
 tokio-util = { version = "0.7", features = ["io"] }
 if-addrs = "0.13"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

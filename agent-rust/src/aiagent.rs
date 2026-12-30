@@ -964,6 +964,10 @@ struct LightweightRequest {
      * 判定依据是 limit=1：客户端正常加载永远不会用小到只够探测的页大小。
      */
     probe: bool,
+    /// 客户端是否接受 gzip 响应体。仅对体积大、可压缩的投影响应生效；
+    /// 浏览器/桌面端 fetch 都会自动解压，但上游若是 4.5MB 的原始 JSON，
+    /// 经隧道传输的耗时远大于主机侧 100ms 的压缩成本。
+    gzip: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1005,6 +1009,7 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
 
     let mut mode: Option<ProjectionMode> = None;
     let mut authorization: Option<String> = None;
+    let mut accept_gzip = false;
     for line in lines {
         if line.is_empty() {
             break;
@@ -1023,6 +1028,8 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
                 }
             } else if name.trim().eq_ignore_ascii_case("authorization") {
                 authorization = Some(value.trim().to_string());
+            } else if name.trim().eq_ignore_ascii_case("accept-encoding") {
+                accept_gzip = accepts_gzip_encoding(value);
             }
         }
     }
@@ -1051,6 +1058,7 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
             authorization,
             mode: ProjectionMode::Full,
             probe: false,
+            gzip: accept_gzip,
         });
     }
     if !matches_v1 && !matches_v2 {
@@ -1062,7 +1070,36 @@ fn parse_lightweight_request(head: &[u8]) -> Option<LightweightRequest> {
         mode,
         // `limit=1` 只可能是探测：正常加载不会用小到只够探测的页大小。
         probe: query_param(target, "limit").map_or(false, |v| v == "1"),
+        gzip: accept_gzip,
     })
+}
+
+/// 判断请求的 Accept-Encoding 是否明确接受 gzip。
+///
+/// 不能只看 contains("gzip")：显式 `gzip;q=0` / `gzip; q=0.0` / `*` 拒绝时
+/// 客户端可能无法解压；按逗号拆分并读取 q 值。
+fn accepts_gzip_encoding(value: &str) -> bool {
+    for part in value.split(',') {
+        let mut pieces = part.split(';');
+        let coding = pieces.next().unwrap_or("").trim();
+        if !coding.eq_ignore_ascii_case("gzip") && !coding.eq_ignore_ascii_case("x-gzip") {
+            continue;
+        }
+        let mut accepted = true;
+        for param in pieces {
+            if let Some(q) = param.trim().strip_prefix("q=") {
+                if let Ok(weight) = q.trim().parse::<f32>() {
+                    if weight <= 0.0 {
+                        accepted = false;
+                    }
+                }
+            }
+        }
+        if accepted {
+            return true;
+        }
+    }
+    false
 }
 
 /// 从 URL 查询串里取某个参数的值（不做 percent-decode，只需比对数字）。
@@ -1406,7 +1443,13 @@ async fn handle_reuse_request(
 /// 让客户端只发一次大 limit 请求即可拿到整段压缩对话（与 v1 主机轻量路径对齐）。
 async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> Result<Vec<u8>, String> {
     if is_v2_context_path(&request.path) {
-        return handle_v2_context_lightweight(port, &request.path, request.authorization.as_deref()).await;
+        return handle_v2_context_lightweight(
+            port,
+            &request.path,
+            request.authorization.as_deref(),
+            request.gzip,
+        )
+        .await;
     }
     if let Some(session_id) = v2_session_id(&request.path) {
         // 探测请求（limit=1）只用来确认「支持哪一档」，不需要真的翻页取全。
@@ -1425,7 +1468,7 @@ async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> 
                 ],
             ));
         }
-        return handle_v2_lightweight_request(
+        return handle_v2_lightweight_request_with_encoding(
             port,
             session_id,
             request.authorization.as_deref(),
@@ -1433,6 +1476,7 @@ async fn handle_lightweight_request(port: u16, request: &LightweightRequest) -> 
             query_param(&request.path, "cursor"),
             query_param(&request.path, "pages").and_then(|v| v.parse::<usize>().ok()),
             query_param(&request.path, "turn"),
+            request.gzip,
         )
         .await;
     }
@@ -1648,6 +1692,29 @@ async fn handle_v2_lightweight_request(
     page_budget_override: Option<usize>,
     turn_id: Option<&str>,
 ) -> Result<Vec<u8>, String> {
+    handle_v2_lightweight_request_with_encoding(
+        port,
+        session_id,
+        authorization,
+        mode,
+        start_cursor,
+        page_budget_override,
+        turn_id,
+        false,
+    )
+    .await
+}
+
+async fn handle_v2_lightweight_request_with_encoding(
+    port: u16,
+    session_id: &str,
+    authorization: Option<&str>,
+    mode: ProjectionMode,
+    start_cursor: Option<&str>,
+    page_budget_override: Option<usize>,
+    turn_id: Option<&str>,
+    gzip: bool,
+) -> Result<Vec<u8>, String> {
     if mode == ProjectionMode::Turn {
         return handle_v2_turn_request(
             port,
@@ -1656,6 +1723,7 @@ async fn handle_v2_lightweight_request(
             start_cursor,
             page_budget_override,
             turn_id,
+            gzip,
         )
         .await;
     }
@@ -1817,7 +1885,7 @@ async fn handle_v2_lightweight_request(
         }
     });
     let out = serde_json::to_vec(&envelope).map_err(|err| format!("序列化轻量响应失败: {}", err))?;
-    Ok(build_http_response(200, "application/json", &out, &[("X-Lightweight", header)]))
+    Ok(build_json_response(200, &out, gzip, &[("X-Lightweight", header)]))
 }
 
 async fn handle_v2_turn_request(
@@ -1827,6 +1895,7 @@ async fn handle_v2_turn_request(
     start_cursor: Option<&str>,
     page_budget_override: Option<usize>,
     turn_id: Option<&str>,
+    gzip: bool,
 ) -> Result<Vec<u8>, String> {
     let page_budget = page_budget_override
         .unwrap_or(V2_TURN_DEFAULT_PAGES)
@@ -1887,7 +1956,17 @@ async fn handle_v2_turn_request(
                 message.get("type").and_then(serde_json::Value::as_str) == Some("user")
                     && message.get("id").and_then(serde_json::Value::as_str) == Some(id)
             }) {
+                // collected 是 desc（最新在前）：目标轮次 = 目标 user 到「更晚的下一条
+                // user」之前的那段。旧实现只 truncate(index+1)，会把目标轮之后的
+                // 全部更新轮次一并返回 —— 展开旧轮次时会拉回数 MB 无关内容。
+                let next_newer_user = collected[..index]
+                    .iter()
+                    .rposition(|message| {
+                        message.get("type").and_then(serde_json::Value::as_str) == Some("user")
+                    });
+                let start = next_newer_user.map(|i| i + 1).unwrap_or(0);
                 collected.truncate(index + 1);
+                collected.drain(0..start);
             }
         }
         cursor = None;
@@ -1910,10 +1989,10 @@ async fn handle_v2_turn_request(
     });
     let out =
         serde_json::to_vec(&envelope).map_err(|err| format!("序列化过程投影失败: {}", err))?;
-    Ok(build_http_response(
+    Ok(build_json_response(
         200,
-        "application/json",
         &out,
+        gzip,
         &[("X-Lightweight", projection_header(ProjectionMode::Turn))],
     ))
 }
@@ -2065,6 +2144,7 @@ async fn handle_v2_context_lightweight(
     port: u16,
     path: &str,
     authorization: Option<&str>,
+    gzip: bool,
 ) -> Result<Vec<u8>, String> {
     let url = format!("http://127.0.0.1:{}{}", port, path);
     let client = local_http_client();
@@ -2114,7 +2194,7 @@ async fn handle_v2_context_lightweight(
         projected_value
     };
     let out = serde_json::to_vec(&envelope).map_err(|err| format!("序列化轻量 context 失败: {}", err))?;
-    Ok(build_http_response(200, "application/json", &out, &[("X-Lightweight", "1")]))
+    Ok(build_json_response(200, &out, gzip, &[("X-Lightweight", "1")]))
 }
 
 /// 最小 percent-encoding：游标是 base64url，仅需转义少量字符即可安全放进 query。
@@ -2133,6 +2213,39 @@ fn urlencoding(value: &str) -> String {
 
 /// 组装一个最小 HTTP/1.1 响应：keep-alive + 正确 Content-Length。
 ///
+/// 组装 JSON 响应；客户端接受 gzip 且响应体足够大时压缩。
+///
+/// 大会话单轮按轮投影可达 4~5MB，经隧道传输的时间远超主机侧一次 gzip
+/// （百毫秒级）。小响应不压缩，避免白白增加头开销。
+fn build_json_response(
+    status: u16,
+    body: &[u8],
+    gzip: bool,
+    extra: &[(&str, &str)],
+) -> Vec<u8> {
+    if !gzip || body.len() < 1024 {
+        return build_http_response(status, "application/json", body, extra);
+    }
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    if encoder.write_all(body).is_err() {
+        return build_http_response(status, "application/json", body, extra);
+    }
+    let Ok(compressed) = encoder.finish() else {
+        return build_http_response(status, "application/json", body, extra);
+    };
+    if compressed.len() >= body.len() {
+        return build_http_response(status, "application/json", body, extra);
+    }
+    let mut headers: Vec<(&str, &str)> = Vec::with_capacity(extra.len() + 2);
+    headers.extend_from_slice(extra);
+    headers.push(("Content-Encoding", "gzip"));
+    headers.push(("Vary", "Accept-Encoding"));
+    build_http_response(status, "application/json", &compressed, &headers)
+}
+
 /// 必须 keep-alive：网关对该隧道启用了连接复用，响应里若写 Connection: close，
 /// 网关的 http.Transport 会在每次响应后关闭连接，复用即失效。Content-Length 精确，
 /// 网关据此判定响应边界，无需关闭连接即可继续复用。
@@ -2489,6 +2602,51 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
         assert!(paths[1].contains("cursor=cursor_p2"), "次请求路径: {}", paths[1]);
     }
 
+    /// 回归：按轮投影只返回目标轮，不能把目标轮之后的更新轮次一起带回。
+    ///
+    /// 页按 desc 返回，目标 user 位于第 2 条；其后（索引更大）是同一轮的助手消息，
+    /// 索引更小的是更晚的轮次。旧实现只 truncate(index+1)，会把所有更新轮次都返回，
+    /// 展开旧轮次时会拉回数 MB 无关内容。
+    #[tokio::test]
+    async fn v2_turn_projection_excludes_newer_turns() {
+        let page = serde_json::json!({
+            "data": [
+                { "type": "assistant", "id": "newer_reply", "content": [{ "type": "text", "text": "更新轮" }] },
+                { "type": "user", "id": "msg_u_newer", "time": { "created": 3000 }, "text": "更新问题" },
+                { "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "本轮后续" }] },
+                { "type": "user", "id": "msg_u_target", "time": { "created": 1000 }, "text": "目标问题" },
+                { "type": "assistant", "id": "a1", "content": [{ "type": "text", "text": "本轮开头" }] }
+            ],
+            "cursor": {}
+        })
+        .to_string();
+        let (port, _server) = serve_mock_opencode(vec![(200, page)]).await;
+
+        let response = handle_v2_lightweight_request(
+            port,
+            "ses_t",
+            None,
+            ProjectionMode::Turn,
+            None,
+            None,
+            Some("msg_u_target"),
+        )
+        .await
+        .unwrap();
+        let (_, body) = split_http_response(&response);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = parsed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap())
+            .collect();
+        // desc 顺序：[newer_reply, msg_u_newer, a2, msg_u_target, a1]
+        // 时间正序：[a1, msg_u_target, a2, msg_u_newer, newer_reply]
+        // 目标轮 = msg_u_target + a2（a1 属于上一轮，更新轮次属于下一轮）
+        assert_eq!(ids, vec!["msg_u_target", "a2"]);
+    }
+
     #[tokio::test]
     async fn v2_outline_projection_skips_boundary_pages_and_returns_ascending_entries() {
         let page1 = serde_json::json!({
@@ -2539,6 +2697,71 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
         assert!(paths[1].contains("cursor=cursor_o2"), "次请求路径: {}", paths[1]);
     }
 
+    #[test]
+    fn accepts_gzip_encoding_parses_quality_values() {
+        assert!(super::accepts_gzip_encoding("gzip, deflate, br"));
+        assert!(super::accepts_gzip_encoding("gzip;q=0.5"));
+        assert!(super::accepts_gzip_encoding("identity, gzip"));
+        assert!(!super::accepts_gzip_encoding("identity"));
+        assert!(!super::accepts_gzip_encoding("gzip;q=0"));
+        assert!(!super::accepts_gzip_encoding("gzip; q=0.0, deflate"));
+        assert!(!super::accepts_gzip_encoding("br, zstd"));
+    }
+
+    #[test]
+    fn parse_lightweight_request_records_accept_encoding() {
+        let head = b"GET /api/session/ses_gz/message?limit=200&turn=msg_u1 HTTP/1.1\r\n\
+Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\nAccept-Encoding: gzip, deflate\r\n\r\n";
+        let req = parse_lightweight_request(head).expect("应命中投影请求");
+        assert!(req.gzip);
+        let plain = b"GET /api/session/ses_gz/message?limit=200&turn=msg_u1 HTTP/1.1\r\n\
+Host: 127.0.0.1:4098\r\nX-Lightweight: turn\r\nAccept-Encoding: gzip;q=0\r\n\r\n";
+        assert!(!parse_lightweight_request(plain).expect("应命中投影请求").gzip);
+    }
+
+    #[tokio::test]
+    async fn v2_turn_projection_gzip_when_client_accepts_encoding() {
+        let page = serde_json::json!({
+            "data": [
+                {
+                    "type": "assistant", "id": "a1",
+                    "content": [{
+                        "type": "tool", "name": "bash",
+                        "state": { "status": "completed", "content": [{ "type": "text", "text": "x".repeat(16_000) }] }
+                    }]
+                },
+                { "type": "user", "id": "msg_u_gz", "time": { "created": 1000 }, "text": "压缩测试" }
+            ],
+            "cursor": {}
+        })
+        .to_string();
+        let (port, _server) = serve_mock_opencode(vec![(200, page)]).await;
+        let request = LightweightRequest {
+            path: "/api/session/ses_gz/message?limit=200&turn=msg_u_gz".to_string(),
+            authorization: None,
+            mode: ProjectionMode::Turn,
+            probe: false,
+            gzip: true,
+        };
+        let response = handle_lightweight_request(port, &request).await.unwrap();
+        let (head, body) = split_http_response(&response);
+        assert!(head.contains("Content-Encoding: gzip"), "应返回 gzip 响应: {head}");
+        assert!(head.contains("Vary: Accept-Encoding"), "应声明 Vary: {head}");
+        assert!(head.contains("X-Lightweight: turn"), "应保留投影头: {head}");
+        let decoded_len: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("Content-Length 应为数字");
+        assert_eq!(decoded_len, body.len(), "Content-Length 必须等于压缩后正文长度");
+        let mut decoder = flate2::read::GzDecoder::new(body.as_slice());
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).expect("gzip 正文应可解压");
+        let parsed: serde_json::Value = serde_json::from_slice(&decoded).unwrap();
+        assert_eq!(parsed["data"][0]["id"], "msg_u_gz");
+        assert!(body.len() < decoded.len(), "大响应应确实被压缩");
+    }
+
     #[tokio::test]
     async fn v2_probe_response_advertises_outline_and_turn_capabilities() {
         let request = LightweightRequest {
@@ -2546,6 +2769,7 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
             authorization: None,
             mode: ProjectionMode::Skeleton,
             probe: true,
+            gzip: false,
         };
         let response = handle_lightweight_request(0, &request).await.unwrap();
         let (head, _) = split_http_response(&response);
