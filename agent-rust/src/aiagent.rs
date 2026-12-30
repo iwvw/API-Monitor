@@ -1485,11 +1485,15 @@ const V2_MESSAGE_MAX_PAGES: usize = 60;
  *
  * 所以首屏只翻这么多页，剩下的由客户端按需继续请求（带上 cursor）。
  */
-const V2_SKELETON_FIRST_SCREEN_PAGES: usize = 3;
-/// 客户端可用 `pages=` 覆盖上面的首屏页数（后台补全 / 上滑继续加载用）。
-const V2_SKELETON_MAX_PAGES: usize = V2_MESSAGE_MAX_PAGES;
+const V2_SKELETON_FIRST_SCREEN_PAGES: usize = 1;
+/// 骨架翻页的底层页大小：比 200 小得多，减少单页原始 JSON 与越界过取。
+const V2_SKELETON_PAGE_LIMIT: usize = 50;
+/// 客户端可用 `pages=` 覆盖首屏页数（按旧的 200 条/页口径换算）。
+const V2_SKELETON_MAX_PAGES: usize =
+    V2_MESSAGE_MAX_PAGES * V2_MESSAGE_PAGE_LIMIT / V2_SKELETON_PAGE_LIMIT;
 /// 轮次边界对齐时最多额外翻几页（见 `handle_v2_lightweight_request`）。
-const V2_SKELETON_BOUNDARY_MAX_PAGES: usize = 4;
+const V2_SKELETON_BOUNDARY_MAX_PAGES: usize = 16;
+const V2_FULL_BOUNDARY_MAX_PAGES: usize = 4;
 /// 按轮过程投影默认翻页上限，足以覆盖数千条消息的超长轮次。
 const V2_TURN_DEFAULT_PAGES: usize = 10;
 /// 按轮过程投影最多翻页数，防止病态轮次无限回源。
@@ -1506,6 +1510,7 @@ struct V2PageCacheKey {
     port: u16,
     session_id: String,
     cursor: Option<String>,
+    limit: usize,
 }
 
 struct CachedV2Page {
@@ -1658,8 +1663,16 @@ async fn handle_v2_lightweight_request(
     let mut cursor: Option<String> = start_cursor.map(str::to_string);
     let mut pages = 0usize;
     // 骨架首屏只要最近若干页；Full 档保持「一次取全」的旧语义。
+    let page_limit = match mode {
+        ProjectionMode::Skeleton => V2_SKELETON_PAGE_LIMIT,
+        _ => V2_MESSAGE_PAGE_LIMIT,
+    };
     let page_budget = match mode {
-        ProjectionMode::Skeleton | ProjectionMode::Outline => page_budget_override
+        ProjectionMode::Skeleton => page_budget_override
+            .map(|pages| pages * V2_MESSAGE_PAGE_LIMIT / V2_SKELETON_PAGE_LIMIT)
+            .unwrap_or(V2_SKELETON_FIRST_SCREEN_PAGES)
+            .clamp(1, V2_SKELETON_MAX_PAGES),
+        ProjectionMode::Outline => page_budget_override
             .unwrap_or(V2_SKELETON_FIRST_SCREEN_PAGES)
             .clamp(1, V2_SKELETON_MAX_PAGES),
         ProjectionMode::Full => V2_MESSAGE_MAX_PAGES,
@@ -1667,7 +1680,15 @@ async fn handle_v2_lightweight_request(
     };
 
     loop {
-        let page = match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+        let page = match fetch_v2_page(
+            port,
+            session_id,
+            authorization,
+            cursor.as_deref(),
+            page_limit,
+        )
+        .await?
+        {
             V2PageResult::Success(page) => page,
             V2PageResult::HttpError { status, body } => {
                 // 第一页就失败：原样回传状态与 body，让客户端按错误路径处理。
@@ -1710,6 +1731,16 @@ async fn handle_v2_lightweight_request(
      * 所以：只要**已收集的最旧一条不是 user 消息**，就继续往前翻，直到落在轮次
      * 起点或到达最早。代价是最多多翻几页，换来的是「上滑看到的每一轮都完整」。
      */
+    let boundary_budget = if mode == ProjectionMode::Skeleton {
+        V2_SKELETON_BOUNDARY_MAX_PAGES
+    } else {
+        V2_FULL_BOUNDARY_MAX_PAGES
+    };
+    let max_pages = if mode == ProjectionMode::Skeleton {
+        V2_SKELETON_MAX_PAGES
+    } else {
+        V2_MESSAGE_MAX_PAGES
+    };
     let mut boundary_pages = 0usize;
     while mode != ProjectionMode::Outline && cursor.is_some() && !collected.is_empty() {
         let oldest_is_user = collected
@@ -1717,13 +1748,10 @@ async fn handle_v2_lightweight_request(
             .and_then(|m| m.get("type"))
             .and_then(serde_json::Value::as_str)
             == Some("user");
-        if oldest_is_user
-            || pages >= V2_SKELETON_MAX_PAGES
-            || boundary_pages >= V2_SKELETON_BOUNDARY_MAX_PAGES
-        {
+        if oldest_is_user || pages >= max_pages || boundary_pages >= boundary_budget {
             break;
         }
-        match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+        match fetch_v2_page(port, session_id, authorization, cursor.as_deref(), page_limit).await? {
             V2PageResult::Success(page) => {
                 let V2PageData {
                     items,
@@ -1808,7 +1836,15 @@ async fn handle_v2_turn_request(
     let mut pages = 0usize;
     let mut found_turn = false;
     while pages < page_budget {
-        let page = match fetch_v2_page(port, session_id, authorization, cursor.as_deref()).await? {
+        let page = match fetch_v2_page(
+            port,
+            session_id,
+            authorization,
+            cursor.as_deref(),
+            V2_MESSAGE_PAGE_LIMIT,
+        )
+        .await?
+        {
             V2PageResult::Success(page) => page,
             V2PageResult::HttpError { status, body } => {
                 if pages == 0 {
@@ -1918,11 +1954,14 @@ async fn fetch_v2_page(
     session_id: &str,
     authorization: Option<&str>,
     cursor: Option<&str>,
+    limit: usize,
 ) -> Result<V2PageResult, String> {
+    let limit = limit.clamp(1, V2_MESSAGE_PAGE_LIMIT);
     let cache_key = V2PageCacheKey {
         port,
         session_id: session_id.to_string(),
         cursor: cursor.map(str::to_string),
+        limit,
     };
     let cursor_owned = cache_key.cursor.clone();
     if let Some(data) = v2_page_cache_lock().get(&cache_key) {
@@ -1935,7 +1974,7 @@ async fn fetch_v2_page(
     }
     let mut url = format!(
         "http://127.0.0.1:{}/api/session/{}/message?limit={}",
-        port, session_id, V2_MESSAGE_PAGE_LIMIT
+        port, session_id, limit
     );
     match cursor_owned.as_deref() {
         Some(c) => {
@@ -2567,7 +2606,7 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
     }
 
     #[tokio::test]
-    async fn v2_page_cache_reuses_pages_across_skeleton_and_turn_requests() {
+    async fn v2_page_cache_keys_by_page_limit_and_reuses_same_limit() {
         let page1 = serde_json::json!({
             "data": [
                 { "type": "assistant", "id": "a2", "content": [{ "type": "text", "text": "完成" }] }
@@ -2583,11 +2622,16 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
                 },
                 { "type": "user", "id": "msg_cache_u1", "time": { "created": 1000 }, "text": "任务" }
             ],
-            "cursor": { "next": "cursor_cache3" }
+            "cursor": {}
         })
         .to_string();
-        let (port, server) =
-            serve_mock_opencode(vec![(200, page1), (200, page2)]).await;
+        let (port, server) = serve_mock_opencode(vec![
+            (200, page1.clone()),
+            (200, page2.clone()),
+            (200, page1),
+            (200, page2),
+        ])
+        .await;
 
         let skeleton = handle_v2_lightweight_request(
             port,
@@ -2595,12 +2639,27 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
             None,
             ProjectionMode::Skeleton,
             None,
-            Some(2),
+            None,
             None,
         )
         .await
         .unwrap();
         let (_, body) = split_http_response(&skeleton);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["data"][0]["id"], "msg_cache_u1");
+
+        let cached_skeleton = handle_v2_lightweight_request(
+            port,
+            "ses_cache_reuse",
+            None,
+            ProjectionMode::Skeleton,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let (_, body) = split_http_response(&cached_skeleton);
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["data"][0]["id"], "msg_cache_u1");
 
@@ -2626,9 +2685,11 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
         let paths = server.await.unwrap();
         assert_eq!(
             paths.len(),
-            2,
-            "按轮展开应复用骨架阶段缓存的页，而不是重新翻页: {paths:?}"
+            4,
+            "骨架(limit=50)与按轮(limit=200)页大小不同，缓存不能混用，同页大小第二次骨架应命中缓存: {paths:?}"
         );
+        assert!(paths[0].contains("limit=50"), "骨架首请求应使用小页: {}", paths[0]);
+        assert!(paths[2].contains("limit=200"), "按轮请求应使用 200 条页: {}", paths[2]);
     }
 
     #[tokio::test]
@@ -2778,19 +2839,24 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
 
     #[tokio::test]
     async fn skeleton_boundary_failure_keeps_cursor_for_retry() {
-        let page1 = serde_json::json!({
-            "data": [
-                {
-                    "type": "assistant", "id": "a1",
-                    "time": { "created": 1, "completed": 2 },
-                    "content": [{ "type": "text", "text": "hi" }]
-                }
-            ],
-            "cursor": { "next": "cursor_boundary" }
-        })
-        .to_string();
+        let page = |id: &str, next: &str| {
+            serde_json::json!({
+                "data": [
+                    {
+                        "type": "assistant", "id": id,
+                        "time": { "created": 1, "completed": 2 },
+                        "content": [{ "type": "text", "text": "hi" }]
+                    }
+                ],
+                "cursor": { "next": next }
+            })
+            .to_string()
+        };
         let (port, server) = serve_mock_opencode(vec![
-            (200, page1),
+            (200, page("a1", "cursor_p2")),
+            (200, page("a2", "cursor_p3")),
+            (200, page("a3", "cursor_p4")),
+            (200, page("a4", "cursor_boundary")),
             (500, r#"{"error":"boom"}"#.to_string()),
         ])
         .await;
@@ -2814,7 +2880,8 @@ Host: 127.0.0.1:4098\r\nX-Lightweight: outline\r\n\r\n";
             "边界页失败时必须保留原游标，不能伪装成已到最早"
         );
         let paths = server.await.unwrap();
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.len(), 5);
+        assert!(paths.iter().all(|path| path.contains("limit=50")), "骨架翻页应使用小页: {paths:?}");
     }
 
     /// SSE 是长连接，必须继续走独占通道；若误入复用隧道，复用后的连接会把
