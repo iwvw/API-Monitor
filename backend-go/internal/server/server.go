@@ -1044,8 +1044,10 @@ func (s *Server) applySecurityHeaders(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", allowHeadersAgent)
 			// 暴露自定义响应头：浏览器跨域下默认读不到 CORS 安全列表以外的响应头，
-			// 客户端据 X-Lightweight 判定主机 Agent 是否支持消息轻量投影，故须显式暴露。
-			w.Header().Set("Access-Control-Expose-Headers", "X-Lightweight,X-Next-Cursor,Link,ETag")
+			// 客户端据 X-Lightweight 判定主机 Agent 是否支持消息轻量投影，并读
+			// X-Lightweight-Capabilities 一次确认 outline/turn 能力（缺它首次展开
+			// 还要多一次 limit=1 探测往返），故须显式暴露。
+			w.Header().Set("Access-Control-Expose-Headers", "X-Lightweight,X-Lightweight-Capabilities,X-Next-Cursor,Link,ETag")
 			// 预检缓存：Chromium 未收到 Max-Age 时只缓存 5 秒，等于每个 API 调用前都多
 			// 一次 OPTIONS 往返（经隧道时约 1.1s）。上限 7200 由浏览器自身封顶。
 			w.Header().Set("Access-Control-Max-Age", "7200")

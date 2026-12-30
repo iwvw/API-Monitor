@@ -1311,8 +1311,10 @@ func TestAIAgentRoutesEchoRequestOrigin(t *testing.T) {
 		}
 	}
 	exposedHeaders := strings.ToLower(res.Header().Get("Access-Control-Expose-Headers"))
-	if !strings.Contains(exposedHeaders, "etag") {
-		t.Fatalf("expose-headers missing etag, got %q", res.Header().Get("Access-Control-Expose-Headers"))
+	for _, want := range []string{"etag", "x-lightweight", "x-lightweight-capabilities"} {
+		if !strings.Contains(exposedHeaders, want) {
+			t.Fatalf("expose-headers missing %q, got %q", want, res.Header().Get("Access-Control-Expose-Headers"))
+		}
 	}
 	// 回显 Origin 必须声明 Vary，避免共享缓存把某个来源的响应发给另一个来源。
 	if !strings.Contains(res.Header().Get("Vary"), "Origin") {
